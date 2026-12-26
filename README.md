@@ -1,0 +1,79 @@
+# UglyFruit Supply — Backend API (`ugly-fruit-be`)
+
+MVP-scope, async-first FastAPI + PostgreSQL backend base source for **UglyFruit Supply** following domain-driven vertical slices (`zhanymkanov/fastapi-best-practices`), SQLAlchemy 2.0 async (`asyncpg`), Alembic async migrations, RFC 7807 Problem Details errors, and `structlog`.
+
+## Tech Stack
+
+- **Runtime:** Python 3.12, `uv`, FastAPI, Uvicorn, `orjson`
+- **Data:** SQLAlchemy 2.0 Async, `asyncpg`, PostgreSQL 17, Alembic (async)
+- **Validation & Settings:** Pydantic v2, `pydantic-settings`
+- **Auth & Security:** Argon2 (`pwdlib`), JWT access/refresh (`pyjwt`), 7 RBAC roles
+- **Observability:** `structlog` (JSON in prod, console in dev), `X-Request-ID` middleware, RFC 7807 Problem Details
+- **Quality:** `ruff`, `mypy --strict`, `pytest`, `pytest-asyncio`, `httpx`, `aiosqlite`
+
+## Directory Structure
+
+```text
+src/
+  core/        # config, async database & Base naming convention, logging, middleware, exceptions, security, pagination
+  health/      # GET /health/live, GET /health/ready
+  auth/        # User model, 7 UglyFruit roles, Argon2 + JWT auth service/deps/router
+  lots/        # Lot & append-only GradingCardRevision vertical slice (idempotent draft_id, SHA-256 signing, FOR UPDATE stock reservation)
+  main.py      # create_app() factory, lifespan, middleware, exception handlers, routers
+alembic/       # async env.py + 0001_initial_mvp_base.py
+tests/         # async pytest suite using httpx ASGITransport + isolated SQLite async engine
+```
+
+## Quick Start (Windows PowerShell)
+
+```powershell
+# 1. Copy env file
+Copy-Item .env.example .env
+
+# 2. Install dependencies
+uv sync
+
+# 3. Start PostgreSQL + apply migrations (optional if using Docker)
+docker compose up -d postgres
+uv run alembic upgrade head
+
+# 4. Run dev server
+uv run uvicorn src.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+OpenAPI docs are available at `http://localhost:8000/docs`.
+
+## Verification Commands
+
+```powershell
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy src
+uv run pytest -v
+```
+
+Using Docker Compose for the full stack (`postgres` + `api`):
+
+```powershell
+docker compose up --build -d
+```
+
+## Key API Endpoints
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/health/live` | Liveness probe |
+| `GET` | `/health/ready` | Readiness probe (`SELECT 1` + DB latency) |
+| `POST` | `/api/v1/auth/register` | Register a user account (Argon2 password hash) |
+| `POST` | `/api/v1/auth/login` | Authenticate and receive JWT access/refresh token pair |
+| `GET` | `/api/v1/auth/me` | Return current authenticated user |
+| `GET` | `/api/v1/lots` | Paginated lots list (`status`, `cultivar`, `search`, `page`, `page_size`) |
+| `POST` | `/api/v1/lots` | Idempotent lot creation via `draft_id` (`201` created, `200` replay) |
+| `GET` | `/api/v1/lots/{lot_id}` | Lot detail with full append-only grading card revision history |
+| `POST` | `/api/v1/lots/{lot_id}/grading-cards` | Create next revision draft & compute `low_sample_power` |
+| `POST` | `/api/v1/lots/{lot_id}/grading-cards/{revision}/sign` | Sign revision with canonical SHA-256 hash; supersedes prior signed revision |
+
+## Security & Production Note
+
+- `src/auth/dependencies.py` provides `get_current_user` and `require_roles(*roles)` across the 7 UglyFruit MVP roles (`grower`, `qa_reviewer`, `dispatcher`, `buyer`, `gate_receiver`, `driver_token`, `admin`). In this MVP base scaffold, `/api/v1/lots` routes are left accessible for local operations workbench integration; attach `Depends(require_roles(...))` before production exposure.
+- Always override `JWT_SECRET_KEY` and database credentials via environment variables in staging/production.
