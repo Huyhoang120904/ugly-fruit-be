@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
 
-from src.lots.constants import Cultivar, GradingCardStatus, LotStatus, SpecEvaluationStatus
+from src.core.enums import Cultivar, GradingCardStatus, LotStatus, SpecEvaluationStatus
 
 WeightKg = Annotated[
     Decimal,

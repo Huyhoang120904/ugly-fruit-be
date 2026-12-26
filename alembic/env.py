@@ -8,10 +8,8 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from src.auth.models import RevokedToken, User  # noqa: F401
 from src.core.config import get_settings
-from src.core.database import Base
-from src.lots.models import GradingCardRevision, Lot  # noqa: F401
+from src.models import Base
 
 config = context.config
 settings = get_settings()

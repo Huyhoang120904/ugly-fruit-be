@@ -4,10 +4,10 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth.constants import UserRole
-from src.auth.dependencies import require_roles
-from src.auth.models import User
+from src.core.enums import UserRole
 from src.core.exceptions import ForbiddenError
+from src.dependencies.auth import require_roles
+from src.models.user import User
 
 
 async def test_register_login_refresh_logout_and_me_flow(client: AsyncClient) -> None:

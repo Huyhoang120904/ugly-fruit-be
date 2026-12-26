@@ -1,43 +1,9 @@
-"""Domain enums and province code helpers for UglyFruit lots."""
+"""Public ULID and human-readable lot code identifier helpers."""
 
 import unicodedata
-from enum import StrEnum
+from datetime import date
 
-
-class Cultivar(StrEnum):
-    """Supported MVP mango cultivars."""
-
-    XOAI_KEO = "xoai_keo"
-    XOAI_DAI_LOAN = "xoai_dai_loan"
-
-
-class LotStatus(StrEnum):
-    """Operational lifecycle statuses for an intake lot."""
-
-    DRAFT = "draft"
-    SYNCING = "syncing"
-    AWAITING_QA = "awaiting_qa"
-    GRADED = "graded"
-    PARTIALLY_ALLOCATED = "partially_allocated"
-    FULLY_ALLOCATED = "fully_allocated"
-    CLOSED = "closed"
-
-
-class GradingCardStatus(StrEnum):
-    """Append-only lifecycle for grading card revisions."""
-
-    DRAFT = "draft"
-    SIGNED = "signed"
-    SUPERSEDED = "superseded"
-
-
-class SpecEvaluationStatus(StrEnum):
-    """Factory specification evaluation outcome."""
-
-    ELIGIBLE = "eligible"
-    AWAITING_MEASUREMENT = "awaiting_measurement"
-    INELIGIBLE = "ineligible"
-
+from ulid import ULID
 
 PROVINCE_CODES: dict[str, str] = {
     "dong nai": "DN",
@@ -55,6 +21,11 @@ PROVINCE_CODES: dict[str, str] = {
 }
 
 
+def generate_ulid() -> str:
+    """Generate a 26-character lexicographically sortable ULID string."""
+    return str(ULID())
+
+
 def province_to_code(province: str) -> str:
     """Convert Vietnamese province name into a short ASCII lot code prefix."""
     normalized = (
@@ -70,3 +41,8 @@ def province_to_code(province: str) -> str:
     if len(parts) == 1:
         return parts[0][:2].upper()
     return "".join(part[0] for part in parts[:3]).upper()
+
+
+def format_lot_code(province: str, harvest_date: date, sequence: int) -> str:
+    """Format a human-readable lot code such as LOT-DN-20261226-001."""
+    return f"LOT-{province_to_code(province)}-{harvest_date.strftime('%Y%m%d')}-{sequence:03d}"

@@ -5,7 +5,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
-from src.auth.constants import UserRole
+from src.core.enums import UserRole
 
 
 class UserCreate(BaseModel):

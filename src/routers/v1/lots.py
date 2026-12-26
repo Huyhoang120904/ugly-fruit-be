@@ -1,18 +1,15 @@
-"""HTTP routes for Lots, append-only Grading Card Revisions, and stock reservation."""
+"""API v1 HTTP routes for Lots, Grading Card Revisions, and stock reservation."""
 
 import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Response, status
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth.constants import UserRole
-from src.auth.dependencies import require_roles
-from src.auth.models import User
-from src.core.database import get_db
-from src.core.pagination import PaginatedResponse
-from src.lots.constants import Cultivar, LotStatus
-from src.lots.schemas import (
+from src.core.enums import Cultivar, LotStatus, UserRole
+from src.dependencies.auth import require_roles
+from src.dependencies.db import DbSession
+from src.models.user import User
+from src.schemas.lot import (
     GradingCardDraftCreate,
     GradingCardRead,
     GradingCardSignRequest,
@@ -21,22 +18,15 @@ from src.lots.schemas import (
     LotRead,
     WeightReservationRequest,
 )
-from src.lots.service import (
-    create_grading_card_draft,
-    create_lot,
-    get_lot_detail,
-    list_lots,
-    reserve_lot_weight,
-    sign_grading_card,
-    to_lot_read,
-)
+from src.services.lot_service import LotService, to_lot_detail_read, to_lot_read
+from src.utils.pagination import PaginatedResponse
 
 router = APIRouter(prefix="/lots", tags=["Lots"])
 
 
 @router.get("", response_model=PaginatedResponse[LotRead])
 async def get_lots(
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: DbSession,
     lot_status: Annotated[LotStatus | None, Query(alias="status")] = None,
     cultivar: Cultivar | None = None,
     search: Annotated[str | None, Query(max_length=120)] = None,
@@ -44,8 +34,8 @@ async def get_lots(
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> PaginatedResponse[LotRead]:
     """List intake lots with pagination, filters, and eager-loaded latest grading card."""
-    return await list_lots(
-        db,
+    service = LotService(db)
+    return await service.list_lots(
         status=lot_status,
         cultivar=cultivar,
         search=search,
@@ -58,7 +48,7 @@ async def get_lots(
 async def post_lot(
     payload: LotCreate,
     response: Response,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: DbSession,
     _current_user: Annotated[
         User,
         Depends(
@@ -72,24 +62,19 @@ async def post_lot(
     ],
 ) -> LotRead:
     """Create a new lot idempotently via draft_id (201 created, 200 idempotent replay)."""
-    lot, created = await create_lot(db, payload)
+    service = LotService(db)
+    lot, created = await service.create_lot(payload)
     if not created:
         response.status_code = status.HTTP_200_OK
     return to_lot_read(lot)
 
 
 @router.get("/{lot_id}", response_model=LotDetailRead)
-async def get_lot(
-    lot_id: uuid.UUID,
-    db: Annotated[AsyncSession, Depends(get_db)],
-) -> LotDetailRead:
+async def get_lot(lot_id: uuid.UUID, db: DbSession) -> LotDetailRead:
     """Return full lot details including append-only grading card revision history."""
-    lot = await get_lot_detail(db, lot_id)
-    summary = to_lot_read(lot)
-    return LotDetailRead(
-        **summary.model_dump(),
-        grading_cards=[GradingCardRead.model_validate(card) for card in lot.grading_cards],
-    )
+    service = LotService(db)
+    lot = await service.get_lot_detail(lot_id)
+    return to_lot_detail_read(lot)
 
 
 @router.post(
@@ -100,14 +85,15 @@ async def get_lot(
 async def post_grading_card_draft(
     lot_id: uuid.UUID,
     payload: GradingCardDraftCreate,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: DbSession,
     _current_user: Annotated[
         User,
         Depends(require_roles(UserRole.QA_REVIEWER, UserRole.ADMIN)),
     ],
 ) -> GradingCardRead:
     """Create the next grading card revision draft and compute sample power flag."""
-    card = await create_grading_card_draft(db, lot_id, payload)
+    service = LotService(db)
+    card = await service.create_grading_card_draft(lot_id, payload)
     return GradingCardRead.model_validate(card)
 
 
@@ -119,30 +105,29 @@ async def post_sign_grading_card(
     lot_id: uuid.UUID,
     revision: int,
     payload: GradingCardSignRequest,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: DbSession,
     _current_user: Annotated[
         User,
         Depends(require_roles(UserRole.QA_REVIEWER, UserRole.ADMIN)),
     ],
 ) -> GradingCardRead:
     """Sign a draft grading card with canonical SHA-256 hash and mark prior signed superseded."""
-    card = await sign_grading_card(db, lot_id, revision, payload)
+    service = LotService(db)
+    card = await service.sign_grading_card(lot_id, revision, payload)
     return GradingCardRead.model_validate(card)
 
 
-@router.post(
-    "/{lot_id}/reserve",
-    response_model=LotRead,
-)
+@router.post("/{lot_id}/reserve", response_model=LotRead)
 async def post_reserve_lot_weight(
     lot_id: uuid.UUID,
     payload: WeightReservationRequest,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: DbSession,
     _current_user: Annotated[
         User,
         Depends(require_roles(UserRole.BUYER, UserRole.DISPATCHER, UserRole.ADMIN)),
     ],
 ) -> LotRead:
     """Atomically reserve available weight for factory processing using SELECT ... FOR UPDATE."""
-    lot = await reserve_lot_weight(db, lot_id, payload.weight_kg)
+    service = LotService(db)
+    lot = await service.reserve_lot_weight(lot_id, payload.weight_kg)
     return to_lot_read(lot)

@@ -8,15 +8,10 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.enums import Cultivar
 from src.core.exceptions import ConflictError
-from src.lots.constants import Cultivar
-from src.lots.schemas import GradingCardDraftCreate, GradingCardSignRequest, LotCreate
-from src.lots.service import (
-    create_grading_card_draft,
-    create_lot,
-    reserve_lot_weight,
-    sign_grading_card,
-)
+from src.schemas.lot import GradingCardDraftCreate, GradingCardSignRequest, LotCreate
+from src.services.lot_service import LotService
 
 
 def _sample_lot_payload(draft_id: uuid.UUID | None = None) -> dict[str, object]:
@@ -254,18 +249,19 @@ async def test_reserve_lot_weight_service_and_http_rbac(
     assert over.json()["code"] == "INSUFFICIENT_AVAILABLE_WEIGHT"
 
     # Service-level check for full allocation and conflict
+    lot_service = LotService(db_session)
     with pytest.raises(ConflictError) as exc_info:
-        await reserve_lot_weight(db_session, lot_id, Decimal("600.00"))
+        await lot_service.reserve_lot_weight(lot_id, Decimal("600.00"))
     assert exc_info.value.code == "INSUFFICIENT_AVAILABLE_WEIGHT"
 
-    full = await reserve_lot_weight(db_session, lot_id, Decimal("550.00"))
+    full = await lot_service.reserve_lot_weight(lot_id, Decimal("550.00"))
     assert full.available_weight_kg == Decimal("0.00")
     assert full.status == "fully_allocated"
 
 
 async def test_same_session_create_draft_and_sign(db_session: AsyncSession) -> None:
-    lot, created = await create_lot(
-        db_session,
+    lot_service = LotService(db_session)
+    lot, created = await lot_service.create_lot(
         LotCreate(
             draft_id=uuid.uuid4(),
             cultivar=Cultivar.XOAI_KEO,
@@ -278,16 +274,14 @@ async def test_same_session_create_draft_and_sign(db_session: AsyncSession) -> N
     )
     assert created is True
 
-    draft = await create_grading_card_draft(
-        db_session,
+    draft = await lot_service.create_grading_card_draft(
         lot.id,
         GradingCardDraftCreate(crates_sampled=3, fruits_inspected=50),
     )
     assert draft.revision == 1
     assert draft.low_sample_power is False
 
-    signed = await sign_grading_card(
-        db_session,
+    signed = await lot_service.sign_grading_card(
         lot.id,
         1,
         GradingCardSignRequest(reviewer_name="Same Session QA"),

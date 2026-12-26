@@ -8,10 +8,9 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool, StaticPool
 
-from src.auth.models import RevokedToken, User  # noqa: F401
-from src.core.database import Base, get_db
-from src.lots.models import GradingCardRevision, Lot  # noqa: F401
+from src.core.database import get_db
 from src.main import create_app
+from src.models import Base
 
 
 @pytest.fixture

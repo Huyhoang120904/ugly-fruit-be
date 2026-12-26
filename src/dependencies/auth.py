@@ -1,4 +1,4 @@
-"""FastAPI authentication and RBAC dependencies."""
+"""FastAPI authentication and RBAC dependencies backed by repositories."""
 
 import uuid
 from collections.abc import Callable, Coroutine
@@ -6,21 +6,20 @@ from typing import Annotated, Any
 
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth.constants import UserRole
-from src.auth.models import User
-from src.auth.service import get_user_by_id, is_token_revoked
-from src.core.database import get_db
+from src.core.enums import UserRole
 from src.core.exceptions import ForbiddenError, UnauthorizedError
 from src.core.security import decode_token
+from src.dependencies.db import DbSession
+from src.models.user import User
+from src.repositories.user_repository import RevokedTokenRepository, UserRepository
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
 async def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: DbSession,
 ) -> User:
     """Validate Bearer access JWT, check revocation list, and load the active user."""
     if credentials is None or credentials.scheme.lower() != "bearer":
@@ -28,7 +27,8 @@ async def get_current_user(
 
     payload = decode_token(credentials.credentials, expected_type="access")
     jti = str(payload["jti"])
-    if await is_token_revoked(db, jti):
+    revoked_repo = RevokedTokenRepository(db)
+    if await revoked_repo.is_revoked(jti):
         raise UnauthorizedError("Access token has been revoked.", code="TOKEN_REVOKED")
 
     try:
@@ -36,7 +36,8 @@ async def get_current_user(
     except ValueError as exc:
         raise UnauthorizedError("Invalid token subject.", code="INVALID_TOKEN") from exc
 
-    user = await get_user_by_id(db, user_id)
+    user_repo = UserRepository(db)
+    user = await user_repo.get_by_uuid(user_id)
     if user is None or not user.is_active:
         raise UnauthorizedError("User not found or inactive.", code="USER_INACTIVE")
     return user

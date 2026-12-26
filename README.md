@@ -1,6 +1,6 @@
 # UglyFruit Supply — Backend API (`ugly-fruit-be`)
 
-MVP-scope, async-first FastAPI + PostgreSQL backend base source for **UglyFruit Supply** following domain-driven vertical slices (`zhanymkanov/fastapi-best-practices`), SQLAlchemy 2.0 async (`asyncpg`), Alembic async migrations, RFC 7807 Problem Details errors, and `structlog`.
+MVP-scope, async-first FastAPI + PostgreSQL backend base source for **UglyFruit Supply** organized in a strict **Layered Architecture** (`models` -> `repositories` -> `services` -> `routers/v1`), using SQLAlchemy 2.0 async (`asyncpg`), Alembic async migrations, RFC 7807 Problem Details errors, and `structlog`.
 
 ## Tech Stack
 
@@ -15,14 +15,25 @@ MVP-scope, async-first FastAPI + PostgreSQL backend base source for **UglyFruit 
 
 ```text
 src/
-  core/        # config, async database & Base naming convention, logging, middleware, exceptions, security, pagination
-  health/      # GET /health/live, GET /health/ready
-  auth/        # User model, 7 UglyFruit roles, Argon2 + JWT auth service/deps/router
-  lots/        # Lot & append-only GradingCardRevision vertical slice (idempotent draft_id, SHA-256 signing, FOR UPDATE stock reservation)
-  main.py      # create_app() factory, lifespan, middleware, exception handlers, routers
-alembic/       # async env.py + 0001_initial_mvp_base.py
-tests/         # async pytest suite using httpx ASGITransport + isolated SQLite async engine
+  core/          # config, async database & Base naming convention, enums, exceptions, logging, middleware, security
+  utils/         # canonical SHA-256 hashing (orjson), ULID/lot_code helpers, PaginatedResponse[T]
+  dependencies/  # DbSession, get_current_user, require_roles(*roles)
+  models/        # SQLAlchemy 2.0 ORM models (User, RevokedToken, Lot, GradingCardRevision)
+  schemas/       # Pydantic v2 DTOs (health, auth, lot)
+  repositories/  # Pure async SQLAlchemy repositories (ZERO FastAPI imports)
+  services/      # Business logic services delegating persistence strictly to repositories
+  routers/       # Thin HTTP glue (health.py + v1/{auth.py, lots.py})
+  main.py        # create_app() factory, lifespan, middleware, exception handlers, routers
+alembic/         # async env.py + 0001_initial_mvp_base.py + 0002_auth_revoked_tokens.py
+scripts/         # idempotent seed_pilot.py (4 demo users + 3 Vietnamese mango pilot lots)
+tests/           # async pytest suite (SQLite local + PostgreSQL 17 CI)
 ```
+
+Layer dependency boundaries:
+- `models/` imports only `core/`
+- `repositories/` imports only `models/` & `core/` (no FastAPI, no services)
+- `services/` imports `repositories/`, `schemas/`, `models/`, `core/`, `utils/` (no FastAPI)
+- `routers/` imports `services/`, `schemas/`, `dependencies/`, `core/`, `utils/` (thin HTTP glue only)
 
 ## Quick Start (Windows PowerShell)
 

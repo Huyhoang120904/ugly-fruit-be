@@ -23,7 +23,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.core.database import Base, TimestampMixin
-from src.lots.constants import GradingCardStatus, LotStatus
+from src.core.enums import GradingCardStatus, LotStatus
 
 JSONPayload = JSON().with_variant(JSONB(), "postgresql")
 

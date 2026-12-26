@@ -6,14 +6,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from src.auth.router import router as auth_router
 from src.core.config import get_settings
 from src.core.database import engine
 from src.core.exceptions import register_exception_handlers
 from src.core.logging import configure_logging, get_logger
 from src.core.middleware import RequestIdMiddleware
-from src.health.router import router as health_router
-from src.lots.router import router as lots_router
+from src.routers.health import router as health_router
+from src.routers.v1 import api_v1_router
 
 logger = get_logger(__name__)
 
@@ -60,8 +59,7 @@ def create_app() -> FastAPI:
     register_exception_handlers(app)
 
     app.include_router(health_router)
-    app.include_router(auth_router, prefix=settings.API_V1_PREFIX)
-    app.include_router(lots_router, prefix=settings.API_V1_PREFIX)
+    app.include_router(api_v1_router, prefix=settings.API_V1_PREFIX)
 
     return app
 

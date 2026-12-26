@@ -7,24 +7,18 @@ from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.auth.constants import UserRole
-from src.auth.schemas import UserCreate
-from src.auth.service import get_user_by_email, register_user
 from src.core.database import async_session_factory, engine
-from src.lots.constants import Cultivar, GradingCardStatus, SpecEvaluationStatus
-from src.lots.schemas import (
+from src.core.enums import Cultivar, GradingCardStatus, SpecEvaluationStatus, UserRole
+from src.schemas.auth import UserCreate
+from src.schemas.lot import (
     FactorySpecEvaluation,
     GradingCardDraftCreate,
     GradingCardSignRequest,
     LotCreate,
     PhysicalMeasurement,
 )
-from src.lots.service import (
-    create_grading_card_draft,
-    create_lot,
-    reserve_lot_weight,
-    sign_grading_card,
-)
+from src.services.auth_service import AuthService
+from src.services.lot_service import LotService
 
 PILOT_LOT_1_DRAFT_ID = uuid.UUID("11111111-1111-4111-8111-111111111101")
 PILOT_LOT_2_DRAFT_ID = uuid.UUID("11111111-1111-4111-8111-111111111102")
@@ -41,18 +35,18 @@ DEMO_USERS: tuple[tuple[str, UserRole, str], ...] = (
 
 async def seed_demo_users(db: AsyncSession) -> list[str]:
     """Seed the 4 UglyFruit pilot portal accounts idempotently."""
+    auth_service = AuthService(db)
     summary: list[str] = []
     for email, role, full_name in DEMO_USERS:
-        existing = await get_user_by_email(db, email)
+        existing = await auth_service.get_user_by_email(email)
         if existing is None:
-            await register_user(
-                db,
+            await auth_service.register(
                 UserCreate(
                     email=email,
                     password=DEMO_PASSWORD,
                     full_name=full_name,
                     role=role,
-                ),
+                )
             )
             summary.append(f"created user {email} ({role.value})")
         else:
@@ -62,11 +56,11 @@ async def seed_demo_users(db: AsyncSession) -> list[str]:
 
 async def seed_pilot_data(db: AsyncSession) -> list[str]:
     """Seed 3 realistic Vietnamese pilot mango lots idempotently."""
+    lot_service = LotService(db)
     summary: list[str] = []
 
     # Lot 1: graded with signed SHA-256 grading card (n=60/60, full sample power)
-    lot1, created1 = await create_lot(
-        db,
+    lot1, created1 = await lot_service.create_lot(
         LotCreate(
             draft_id=PILOT_LOT_1_DRAFT_ID,
             cultivar=Cultivar.XOAI_KEO,
@@ -79,8 +73,7 @@ async def seed_pilot_data(db: AsyncSession) -> list[str]:
         ),
     )
     if created1:
-        await create_grading_card_draft(
-            db,
+        await lot_service.create_grading_card_draft(
             lot1.id,
             GradingCardDraftCreate(
                 crates_sampled=5,
@@ -128,8 +121,7 @@ async def seed_pilot_data(db: AsyncSession) -> list[str]:
                 ],
             ),
         )
-        await sign_grading_card(
-            db,
+        await lot_service.sign_grading_card(
             lot1.id,
             1,
             GradingCardSignRequest(reviewer_name="Nguyễn Minh QA"),
@@ -139,8 +131,7 @@ async def seed_pilot_data(db: AsyncSession) -> list[str]:
         summary.append(f"exists {lot1.lot_code}")
 
     # Lot 2: awaiting_qa with draft grading card (low_sample_power=True)
-    lot2, created2 = await create_lot(
-        db,
+    lot2, created2 = await lot_service.create_lot(
         LotCreate(
             draft_id=PILOT_LOT_2_DRAFT_ID,
             cultivar=Cultivar.XOAI_DAI_LOAN,
@@ -153,8 +144,7 @@ async def seed_pilot_data(db: AsyncSession) -> list[str]:
         ),
     )
     if created2:
-        await create_grading_card_draft(
-            db,
+        await lot_service.create_grading_card_draft(
             lot2.id,
             GradingCardDraftCreate(
                 crates_sampled=2,
@@ -193,8 +183,7 @@ async def seed_pilot_data(db: AsyncSession) -> list[str]:
         summary.append(f"exists {lot2.lot_code}")
 
     # Lot 3: partially_allocated with signed card + reserved stock
-    lot3, created3 = await create_lot(
-        db,
+    lot3, created3 = await lot_service.create_lot(
         LotCreate(
             draft_id=PILOT_LOT_3_DRAFT_ID,
             cultivar=Cultivar.XOAI_KEO,
@@ -207,8 +196,7 @@ async def seed_pilot_data(db: AsyncSession) -> list[str]:
         ),
     )
     if created3:
-        await create_grading_card_draft(
-            db,
+        await lot_service.create_grading_card_draft(
             lot3.id,
             GradingCardDraftCreate(
                 crates_sampled=5,
@@ -251,14 +239,13 @@ async def seed_pilot_data(db: AsyncSession) -> list[str]:
                 ],
             ),
         )
-        card = await sign_grading_card(
-            db,
+        card = await lot_service.sign_grading_card(
             lot3.id,
             1,
             GradingCardSignRequest(reviewer_name="Trần Thảo QA"),
         )
         assert card.status == GradingCardStatus.SIGNED.value
-        await reserve_lot_weight(db, lot3.id, Decimal("400.00"))
+        await lot_service.reserve_lot_weight(lot3.id, Decimal("400.00"))
         summary.append(f"created+allocated {lot3.lot_code}")
     else:
         summary.append(f"exists {lot3.lot_code}")

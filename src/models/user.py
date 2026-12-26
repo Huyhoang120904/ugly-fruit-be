@@ -6,8 +6,8 @@ from datetime import datetime
 from sqlalchemy import Boolean, DateTime, String, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
-from src.auth.constants import UserRole
 from src.core.database import Base, TimestampMixin, utc_now
+from src.core.enums import UserRole
 
 
 class User(TimestampMixin, Base):
