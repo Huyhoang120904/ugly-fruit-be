@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth.constants import UserRole
 from src.auth.models import User
-from src.auth.service import get_user_by_id
+from src.auth.service import get_user_by_id, is_token_revoked
 from src.core.database import get_db
 from src.core.exceptions import ForbiddenError, UnauthorizedError
 from src.core.security import decode_token
@@ -22,11 +22,15 @@ async def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> User:
-    """Validate Bearer access JWT and load the corresponding active user."""
+    """Validate Bearer access JWT, check revocation list, and load the active user."""
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise UnauthorizedError("Missing bearer token.", code="MISSING_TOKEN")
 
     payload = decode_token(credentials.credentials, expected_type="access")
+    jti = str(payload["jti"])
+    if await is_token_revoked(db, jti):
+        raise UnauthorizedError("Access token has been revoked.", code="TOKEN_REVOKED")
+
     try:
         user_id = uuid.UUID(str(payload["sub"]))
     except ValueError as exc:

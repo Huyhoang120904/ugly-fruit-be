@@ -1,4 +1,4 @@
-"""HTTP routes for Lots and append-only Grading Card Revisions."""
+"""HTTP routes for Lots, append-only Grading Card Revisions, and stock reservation."""
 
 import uuid
 from typing import Annotated
@@ -6,6 +6,9 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.auth.constants import UserRole
+from src.auth.dependencies import require_roles
+from src.auth.models import User
 from src.core.database import get_db
 from src.core.pagination import PaginatedResponse
 from src.lots.constants import Cultivar, LotStatus
@@ -16,12 +19,14 @@ from src.lots.schemas import (
     LotCreate,
     LotDetailRead,
     LotRead,
+    WeightReservationRequest,
 )
 from src.lots.service import (
     create_grading_card_draft,
     create_lot,
     get_lot_detail,
     list_lots,
+    reserve_lot_weight,
     sign_grading_card,
     to_lot_read,
 )
@@ -54,6 +59,17 @@ async def post_lot(
     payload: LotCreate,
     response: Response,
     db: Annotated[AsyncSession, Depends(get_db)],
+    _current_user: Annotated[
+        User,
+        Depends(
+            require_roles(
+                UserRole.GROWER,
+                UserRole.QA_REVIEWER,
+                UserRole.DISPATCHER,
+                UserRole.ADMIN,
+            )
+        ),
+    ],
 ) -> LotRead:
     """Create a new lot idempotently via draft_id (201 created, 200 idempotent replay)."""
     lot, created = await create_lot(db, payload)
@@ -85,6 +101,10 @@ async def post_grading_card_draft(
     lot_id: uuid.UUID,
     payload: GradingCardDraftCreate,
     db: Annotated[AsyncSession, Depends(get_db)],
+    _current_user: Annotated[
+        User,
+        Depends(require_roles(UserRole.QA_REVIEWER, UserRole.ADMIN)),
+    ],
 ) -> GradingCardRead:
     """Create the next grading card revision draft and compute sample power flag."""
     card = await create_grading_card_draft(db, lot_id, payload)
@@ -100,7 +120,29 @@ async def post_sign_grading_card(
     revision: int,
     payload: GradingCardSignRequest,
     db: Annotated[AsyncSession, Depends(get_db)],
+    _current_user: Annotated[
+        User,
+        Depends(require_roles(UserRole.QA_REVIEWER, UserRole.ADMIN)),
+    ],
 ) -> GradingCardRead:
     """Sign a draft grading card with canonical SHA-256 hash and mark prior signed superseded."""
     card = await sign_grading_card(db, lot_id, revision, payload)
     return GradingCardRead.model_validate(card)
+
+
+@router.post(
+    "/{lot_id}/reserve",
+    response_model=LotRead,
+)
+async def post_reserve_lot_weight(
+    lot_id: uuid.UUID,
+    payload: WeightReservationRequest,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    _current_user: Annotated[
+        User,
+        Depends(require_roles(UserRole.BUYER, UserRole.DISPATCHER, UserRole.ADMIN)),
+    ],
+) -> LotRead:
+    """Atomically reserve available weight for factory processing using SELECT ... FOR UPDATE."""
+    lot = await reserve_lot_weight(db, lot_id, payload.weight_kg)
+    return to_lot_read(lot)

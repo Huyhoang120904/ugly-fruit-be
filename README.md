@@ -65,13 +65,16 @@ docker compose up --build -d
 | `GET` | `/health/live` | Liveness probe |
 | `GET` | `/health/ready` | Readiness probe (`SELECT 1` + DB latency) |
 | `POST` | `/api/v1/auth/register` | Register a user account (Argon2 password hash) |
-| `POST` | `/api/v1/auth/login` | Authenticate and receive JWT access/refresh token pair |
+| `POST` | `/api/v1/auth/login` | Authenticate and receive JWT token pair + `user` |
+| `POST` | `/api/v1/auth/refresh` | Rotate refresh JWT into a new token pair + `user` |
+| `POST` | `/api/v1/auth/logout` | Revoke active access & refresh JWTs |
 | `GET` | `/api/v1/auth/me` | Return current authenticated user |
-| `GET` | `/api/v1/lots` | Paginated lots list (`status`, `cultivar`, `search`, `page`, `page_size`) |
-| `POST` | `/api/v1/lots` | Idempotent lot creation via `draft_id` (`201` created, `200` replay) |
-| `GET` | `/api/v1/lots/{lot_id}` | Lot detail with full append-only grading card revision history |
-| `POST` | `/api/v1/lots/{lot_id}/grading-cards` | Create next revision draft & compute `low_sample_power` |
-| `POST` | `/api/v1/lots/{lot_id}/grading-cards/{revision}/sign` | Sign revision with canonical SHA-256 hash; supersedes prior signed revision |
+| `GET` | `/api/v1/lots` | Public paginated lots list (`status`, `cultivar`, `search`, `page`, `page_size`) |
+| `POST` | `/api/v1/lots` | Idempotent lot creation via `draft_id` (RBAC: `grower`, `qa_reviewer`, `dispatcher`, `admin`) |
+| `GET` | `/api/v1/lots/{lot_id}` | Public lot detail with full append-only grading card revision history |
+| `POST` | `/api/v1/lots/{lot_id}/grading-cards` | Create next revision draft & compute `low_sample_power` (RBAC: `qa_reviewer`, `admin`) |
+| `POST` | `/api/v1/lots/{lot_id}/grading-cards/{revision}/sign` | Sign revision with canonical SHA-256 hash (RBAC: `qa_reviewer`, `admin`) |
+| `POST` | `/api/v1/lots/{lot_id}/reserve` | Reserve available weight via `SELECT ... FOR UPDATE` (RBAC: `buyer`, `dispatcher`, `admin`) |
 
 ## CI/CD & Automation
 
@@ -79,14 +82,20 @@ docker compose up --build -d
 - **CD (`.github/workflows/cd.yml`)**: builds & pushes Docker images to `ghcr.io/<owner>/<repo>` on pushes to `main`, `v*` tags, or manual `workflow_dispatch` (`staging`/`production`), with a gated SSH/Docker Compose VPS deploy job (`vars.DEPLOY_ENABLED == 'true'`).
 - **Dependabot (`.github/dependabot.yml`)**: weekly update PRs for `uv`, `docker`, and `github-actions`.
 
-## Pilot Seed Data
+## Pilot Seed Data & Demo Accounts
 
 ```powershell
-# Idempotent seed of 3 Vietnamese mango pilot lots (graded + draft + partially_allocated)
+# Idempotent seed of 4 demo portal accounts + 3 Vietnamese mango pilot lots
 uv run python -m scripts.seed_pilot
 ```
 
+Demo accounts (password `UglyFruit@2027`):
+- `grower@uglyfruit.vn` (`grower`) — HTX Xoài Sạch Xuân Lộc
+- `factory@uglyfruit.vn` (`buyer`) — Nhà Máy Chế Biến Puree Sài Gòn
+- `qa@uglyfruit.vn` (`qa_reviewer`) — Nguyễn Minh QA
+- `admin@uglyfruit.vn` (`admin`) — Điều Hành UglyFruit
+
 ## Security & Production Note
 
-- `src/auth/dependencies.py` provides `get_current_user` and `require_roles(*roles)` across the 7 UglyFruit MVP roles (`grower`, `qa_reviewer`, `dispatcher`, `buyer`, `gate_receiver`, `driver_token`, `admin`). In this MVP base scaffold, `/api/v1/lots` routes are left accessible for local operations workbench integration; attach `Depends(require_roles(...))` before production exposure.
-- Always override `JWT_SECRET_KEY` and database credentials via environment variables in staging/production.
+- Mutating `/api/v1/lots` routes enforce `require_roles(...)` backed by persistent `revoked_tokens` JWT rotation/logout invalidation. `GET /api/v1/lots` and `GET /api/v1/lots/{lot_id}` remain publicly readable for landing-page preview and SSR reads.
+- Always override `JWT_SECRET_KEY`, demo accounts, and database credentials via environment variables in staging/production.

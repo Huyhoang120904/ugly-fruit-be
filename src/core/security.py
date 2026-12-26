@@ -1,5 +1,6 @@
 """Password hashing (Argon2 via pwdlib) and JWT token helpers (PyJWT)."""
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -35,6 +36,7 @@ def _create_token(
         "sub": subject,
         "role": role,
         "type": token_type,
+        "jti": str(uuid.uuid4()),
         "iat": int(now.timestamp()),
         "exp": int((now + expires_delta).timestamp()),
     }
@@ -79,7 +81,7 @@ def decode_token(
     expected_type: Literal["access", "refresh"] = "access",
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """Decode and validate a JWT token, enforcing token type and expiration."""
+    """Decode and validate a JWT token, enforcing token type, subject, jti, and expiration."""
     cfg = settings or get_settings()
     try:
         payload: dict[str, Any] = jwt.decode(
@@ -97,5 +99,8 @@ def decode_token(
 
     if not isinstance(payload.get("sub"), str):
         raise UnauthorizedError("Token subject missing.", code="INVALID_TOKEN")
+
+    if not isinstance(payload.get("jti"), str) or not payload["jti"]:
+        raise UnauthorizedError("Token identifier missing.", code="INVALID_TOKEN")
 
     return payload

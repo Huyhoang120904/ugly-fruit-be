@@ -7,6 +7,9 @@ from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.auth.constants import UserRole
+from src.auth.schemas import UserCreate
+from src.auth.service import get_user_by_email, register_user
 from src.core.database import async_session_factory, engine
 from src.lots.constants import Cultivar, GradingCardStatus, SpecEvaluationStatus
 from src.lots.schemas import (
@@ -26,6 +29,35 @@ from src.lots.service import (
 PILOT_LOT_1_DRAFT_ID = uuid.UUID("11111111-1111-4111-8111-111111111101")
 PILOT_LOT_2_DRAFT_ID = uuid.UUID("11111111-1111-4111-8111-111111111102")
 PILOT_LOT_3_DRAFT_ID = uuid.UUID("11111111-1111-4111-8111-111111111103")
+
+DEMO_PASSWORD = "UglyFruit@2027"
+DEMO_USERS: tuple[tuple[str, UserRole, str], ...] = (
+    ("grower@uglyfruit.vn", UserRole.GROWER, "HTX Xoài Sạch Xuân Lộc"),
+    ("factory@uglyfruit.vn", UserRole.BUYER, "Nhà Máy Chế Biến Puree Sài Gòn"),
+    ("qa@uglyfruit.vn", UserRole.QA_REVIEWER, "Nguyễn Minh QA"),
+    ("admin@uglyfruit.vn", UserRole.ADMIN, "Điều Hành UglyFruit"),
+)
+
+
+async def seed_demo_users(db: AsyncSession) -> list[str]:
+    """Seed the 4 UglyFruit pilot portal accounts idempotently."""
+    summary: list[str] = []
+    for email, role, full_name in DEMO_USERS:
+        existing = await get_user_by_email(db, email)
+        if existing is None:
+            await register_user(
+                db,
+                UserCreate(
+                    email=email,
+                    password=DEMO_PASSWORD,
+                    full_name=full_name,
+                    role=role,
+                ),
+            )
+            summary.append(f"created user {email} ({role.value})")
+        else:
+            summary.append(f"exists user {email}")
+    return summary
 
 
 async def seed_pilot_data(db: AsyncSession) -> list[str]:
@@ -235,11 +267,13 @@ async def seed_pilot_data(db: AsyncSession) -> list[str]:
 
 
 async def main() -> None:
-    """CLI entrypoint for seeding pilot data into DATABASE_URL."""
+    """CLI entrypoint for seeding pilot users and lots into DATABASE_URL."""
     try:
         async with async_session_factory() as session:
-            results = await seed_pilot_data(session)
-        print("Pilot seed complete:", ", ".join(results))
+            user_results = await seed_demo_users(session)
+            lot_results = await seed_pilot_data(session)
+        print("Pilot users:", ", ".join(user_results))
+        print("Pilot lots:", ", ".join(lot_results))
     finally:
         await engine.dispose()
 

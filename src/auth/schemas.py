@@ -24,13 +24,22 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
-class TokenPair(BaseModel):
-    """JWT access and refresh token pair."""
+class RefreshTokenRequest(BaseModel):
+    """Request payload for rotating a refresh JWT into a new token pair."""
 
-    access_token: str
-    refresh_token: str
-    token_type: str = "bearer"
-    expires_in: int
+    refresh_token: str = Field(min_length=1)
+
+
+class LogoutRequest(BaseModel):
+    """Optional logout payload carrying the client's refresh JWT for revocation."""
+
+    refresh_token: str | None = Field(default=None, min_length=1)
+
+
+class LogoutResponse(BaseModel):
+    """Confirmation envelope returned by logout."""
+
+    status: str = "ok"
 
 
 class UserRead(BaseModel):
@@ -45,3 +54,13 @@ class UserRead(BaseModel):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+
+
+class TokenPair(BaseModel):
+    """JWT access and refresh token pair paired with the authenticated user."""
+
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    user: UserRead

@@ -1,4 +1,4 @@
-"""Tests for Lots lifecycle, idempotent draft_id, grading revisions, and stock reservation."""
+"""Tests for Lots lifecycle, RBAC, idempotent draft_id, grading revisions, and reservation."""
 
 import uuid
 from datetime import date
@@ -32,11 +32,33 @@ def _sample_lot_payload(draft_id: uuid.UUID | None = None) -> dict[str, object]:
     }
 
 
+async def _auth_headers(client: AsyncClient, role: str) -> dict[str, str]:
+    email = f"{role}-{uuid.uuid4().hex[:8]}@uglyfruit.vn"
+    password = "StrongPassword123!"
+    reg = await client.post(
+        "/api/v1/auth/register",
+        json={"email": email, "password": password, "full_name": f"Test {role}", "role": role},
+    )
+    assert reg.status_code == 201
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": password},
+    )
+    assert login.status_code == 200
+    token = str(login.json()["access_token"])
+    return {"Authorization": f"Bearer {token}"}
+
+
 async def test_create_lot_and_idempotent_replay(client: AsyncClient) -> None:
+    grower_headers = await _auth_headers(client, "grower")
     draft_id = uuid.uuid4()
     payload = _sample_lot_payload(draft_id)
 
-    first = await client.post("/api/v1/lots", json=payload)
+    # Unauthenticated creation fails 401
+    unauth = await client.post("/api/v1/lots", json=payload)
+    assert unauth.status_code == 401
+
+    first = await client.post("/api/v1/lots", json=payload, headers=grower_headers)
     assert first.status_code == 201
     lot = first.json()
     assert lot["lot_code"] == "LOT-DN-20261226-001"
@@ -47,12 +69,13 @@ async def test_create_lot_and_idempotent_replay(client: AsyncClient) -> None:
     assert lot["status"] == "awaiting_qa"
     assert lot["latest_grading_card"] is None
 
-    replay = await client.post("/api/v1/lots", json=payload)
+    replay = await client.post("/api/v1/lots", json=payload, headers=grower_headers)
     assert replay.status_code == 200
     assert replay.json()["id"] == lot["id"]
     assert replay.json()["lot_code"] == lot["lot_code"]
     assert replay.json()["public_ulid"] == lot["public_ulid"]
 
+    # Public reads work without auth
     list_res = await client.get(
         "/api/v1/lots",
         params={"cultivar": "xoai_keo", "search": "Xuân Lộc", "page": 1, "page_size": 10},
@@ -68,32 +91,47 @@ async def test_create_lot_and_idempotent_replay(client: AsyncClient) -> None:
 
 
 async def test_grading_card_draft_sign_immutability_and_supersede(client: AsyncClient) -> None:
-    lot_res = await client.post("/api/v1/lots", json=_sample_lot_payload())
+    grower_headers = await _auth_headers(client, "grower")
+    qa_headers = await _auth_headers(client, "qa_reviewer")
+
+    lot_res = await client.post("/api/v1/lots", json=_sample_lot_payload(), headers=grower_headers)
     assert lot_res.status_code == 201
     lot_id = lot_res.json()["id"]
+
+    draft_payload = {
+        "crates_sampled": 3,
+        "fruits_inspected": 30,
+        "visual_assessment": {"defect_rate_pct": 14.2, "source_type": "ai_vision"},
+        "physical_measurements": [
+            {
+                "metric": "brix",
+                "value": 13.8,
+                "unit": "°Brix",
+                "source_type": "instrument",
+                "device_id": "REF-ATAGO-01",
+                "sample_count": 10,
+            }
+        ],
+        "factory_spec_evaluation": [
+            {"line": "Puree", "status": "eligible", "reason": "Brix >= 12.5"},
+            {"line": "Sấy dẻo", "status": "awaiting_measurement", "reason": "Chờ đo độ cứng"},
+        ],
+    }
+
+    # Grower cannot create grading card drafts (403 Forbidden)
+    forbidden_draft = await client.post(
+        f"/api/v1/lots/{lot_id}/grading-cards",
+        json=draft_payload,
+        headers=grower_headers,
+    )
+    assert forbidden_draft.status_code == 403
+    assert forbidden_draft.json()["code"] == "INSUFFICIENT_ROLE"
 
     # crates_total = 42 -> min crates = max(3, ceil(4.2)) = 5; fruits < 48 => low_sample_power=True
     draft_v1_res = await client.post(
         f"/api/v1/lots/{lot_id}/grading-cards",
-        json={
-            "crates_sampled": 3,
-            "fruits_inspected": 30,
-            "visual_assessment": {"defect_rate_pct": 14.2, "source_type": "ai_vision"},
-            "physical_measurements": [
-                {
-                    "metric": "brix",
-                    "value": 13.8,
-                    "unit": "°Brix",
-                    "source_type": "instrument",
-                    "device_id": "REF-ATAGO-01",
-                    "sample_count": 10,
-                }
-            ],
-            "factory_spec_evaluation": [
-                {"line": "Puree", "status": "eligible", "reason": "Brix >= 12.5"},
-                {"line": "Sấy dẻo", "status": "awaiting_measurement", "reason": "Chờ đo độ cứng"},
-            ],
-        },
+        json=draft_payload,
+        headers=qa_headers,
     )
     assert draft_v1_res.status_code == 201
     card_v1 = draft_v1_res.json()
@@ -102,9 +140,18 @@ async def test_grading_card_draft_sign_immutability_and_supersede(client: AsyncC
     assert card_v1["low_sample_power"] is True
     assert card_v1["card_sha256"] is None
 
+    # Grower cannot sign grading cards (403 Forbidden)
+    forbidden_sign = await client.post(
+        f"/api/v1/lots/{lot_id}/grading-cards/1/sign",
+        json={"reviewer_name": "Unauthorized Grower"},
+        headers=grower_headers,
+    )
+    assert forbidden_sign.status_code == 403
+
     sign_v1_res = await client.post(
         f"/api/v1/lots/{lot_id}/grading-cards/1/sign",
         json={"reviewer_name": "Trần Minh QA"},
+        headers=qa_headers,
     )
     assert sign_v1_res.status_code == 200
     signed_v1 = sign_v1_res.json()
@@ -117,6 +164,7 @@ async def test_grading_card_draft_sign_immutability_and_supersede(client: AsyncC
     resign_v1 = await client.post(
         f"/api/v1/lots/{lot_id}/grading-cards/1/sign",
         json={"reviewer_name": "Another QA"},
+        headers=qa_headers,
     )
     assert resign_v1.status_code == 409
     assert resign_v1.json()["code"] == "GRADING_CARD_ALREADY_SIGNED"
@@ -137,6 +185,7 @@ async def test_grading_card_draft_sign_immutability_and_supersede(client: AsyncC
                 {"line": "Sấy dẻo", "status": "eligible", "reason": "Độ cứng đạt chuẩn"},
             ],
         },
+        headers=qa_headers,
     )
     assert draft_v2_res.status_code == 201
     assert draft_v2_res.json()["revision"] == 2
@@ -145,6 +194,7 @@ async def test_grading_card_draft_sign_immutability_and_supersede(client: AsyncC
     sign_v2_res = await client.post(
         f"/api/v1/lots/{lot_id}/grading-cards/2/sign",
         json={"reviewer_name": "Trần Minh QA"},
+        headers=qa_headers,
     )
     assert sign_v2_res.status_code == 200
     signed_v2 = sign_v2_res.json()
@@ -161,15 +211,49 @@ async def test_grading_card_draft_sign_immutability_and_supersede(client: AsyncC
     assert detail["latest_grading_card"]["revision"] == 2
 
 
-async def test_reserve_lot_weight(client: AsyncClient, db_session: AsyncSession) -> None:
-    lot_res = await client.post("/api/v1/lots", json=_sample_lot_payload())
+async def test_reserve_lot_weight_service_and_http_rbac(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    grower_headers = await _auth_headers(client, "grower")
+    buyer_headers = await _auth_headers(client, "buyer")
+
+    lot_res = await client.post("/api/v1/lots", json=_sample_lot_payload(), headers=grower_headers)
     assert lot_res.status_code == 201
-    lot_id = uuid.UUID(lot_res.json()["id"])
+    lot_id_str = lot_res.json()["id"]
+    lot_id = uuid.UUID(lot_id_str)
 
-    partial = await reserve_lot_weight(db_session, lot_id, Decimal("300.50"))
-    assert partial.available_weight_kg == Decimal("550.00")
-    assert partial.status == "partially_allocated"
+    # Unauthenticated -> 401
+    unauth = await client.post(f"/api/v1/lots/{lot_id_str}/reserve", json={"weight_kg": 100})
+    assert unauth.status_code == 401
 
+    # Grower role forbidden -> 403
+    forbidden = await client.post(
+        f"/api/v1/lots/{lot_id_str}/reserve",
+        json={"weight_kg": 100},
+        headers=grower_headers,
+    )
+    assert forbidden.status_code == 403
+
+    # Buyer reserves via HTTP endpoint
+    http_reserve = await client.post(
+        f"/api/v1/lots/{lot_id_str}/reserve",
+        json={"weight_kg": 300.50},
+        headers=buyer_headers,
+    )
+    assert http_reserve.status_code == 200
+    assert http_reserve.json()["available_weight_kg"] == 550.0
+    assert http_reserve.json()["status"] == "partially_allocated"
+
+    # Over-reservation returns 409 Conflict
+    over = await client.post(
+        f"/api/v1/lots/{lot_id_str}/reserve",
+        json={"weight_kg": 600.0},
+        headers=buyer_headers,
+    )
+    assert over.status_code == 409
+    assert over.json()["code"] == "INSUFFICIENT_AVAILABLE_WEIGHT"
+
+    # Service-level check for full allocation and conflict
     with pytest.raises(ConflictError) as exc_info:
         await reserve_lot_weight(db_session, lot_id, Decimal("600.00"))
     assert exc_info.value.code == "INSUFFICIENT_AVAILABLE_WEIGHT"

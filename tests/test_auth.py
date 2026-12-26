@@ -1,4 +1,4 @@
-"""Tests for authentication, Argon2 hashing, JWT tokens, RBAC, and RFC 7807 errors."""
+"""Tests for auth registration, login, refresh rotation, logout revocation, and RBAC."""
 
 import pytest
 from httpx import AsyncClient
@@ -10,7 +10,7 @@ from src.auth.models import User
 from src.core.exceptions import ForbiddenError
 
 
-async def test_register_login_and_me_flow(client: AsyncClient) -> None:
+async def test_register_login_refresh_logout_and_me_flow(client: AsyncClient) -> None:
     register_payload = {
         "email": "qa@uglyfruit.supply",
         "password": "StrongPassword123!",
@@ -39,6 +39,8 @@ async def test_register_login_and_me_flow(client: AsyncClient) -> None:
     assert login_res.status_code == 200
     tokens = login_res.json()
     assert tokens["token_type"] == "bearer"
+    assert tokens["user"]["email"] == "qa@uglyfruit.supply"
+    assert tokens["user"]["role"] == "qa_reviewer"
     access_token = tokens["access_token"]
     refresh_token = tokens["refresh_token"]
 
@@ -55,6 +57,48 @@ async def test_register_login_and_me_flow(client: AsyncClient) -> None:
     )
     assert wrong_type_res.status_code == 401
     assert wrong_type_res.json()["code"] == "INVALID_TOKEN_TYPE"
+
+    # Refresh rotates old refresh token into a new pair and returns user profile
+    refresh_res = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_token},
+    )
+    assert refresh_res.status_code == 200
+    rotated = refresh_res.json()
+    assert rotated["user"]["email"] == "qa@uglyfruit.supply"
+    assert rotated["refresh_token"] != refresh_token
+    assert rotated["access_token"] != access_token
+
+    # Reusing rotated refresh token fails with 401 TOKEN_REVOKED
+    reuse_res = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_token},
+    )
+    assert reuse_res.status_code == 401
+    assert reuse_res.json()["code"] == "TOKEN_REVOKED"
+
+    # Logout revokes both active access token and new refresh token
+    logout_res = await client.post(
+        "/api/v1/auth/logout",
+        headers={"Authorization": f"Bearer {rotated['access_token']}"},
+        json={"refresh_token": rotated["refresh_token"]},
+    )
+    assert logout_res.status_code == 200
+    assert logout_res.json() == {"status": "ok"}
+
+    revoked_access_me = await client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {rotated['access_token']}"},
+    )
+    assert revoked_access_me.status_code == 401
+    assert revoked_access_me.json()["code"] == "TOKEN_REVOKED"
+
+    revoked_refresh = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": rotated["refresh_token"]},
+    )
+    assert revoked_refresh.status_code == 401
+    assert revoked_refresh.json()["code"] == "TOKEN_REVOKED"
 
 
 async def test_auth_errors_and_validation_problem_detail(client: AsyncClient) -> None:

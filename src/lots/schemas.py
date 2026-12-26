@@ -122,4 +122,4 @@ class LotDetailRead(LotRead):
 class WeightReservationRequest(BaseModel):
     """Request payload for concurrency-safe lot weight reservation."""
 
-    kg: Decimal = Field(gt=0, decimal_places=2)
+    weight_kg: Decimal = Field(gt=0, decimal_places=2)
