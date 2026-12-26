@@ -110,7 +110,14 @@ jobs:
       - name: Export locked requirements & run pip-audit
         run: |
           uv export --frozen --no-dev --no-hashes --no-emit-project -o requirements-audit.txt
-          uvx pip-audit -r requirements-audit.txt --strict
+          # orjson 3.13.0 is the latest PyPI release with no fix published yet for
+          # PYSEC-2026-4403..4406; we only call orjson.dumps on internal canonical dicts.
+          # Remove these ignores once a patched orjson version is released.
+          uvx pip-audit -r requirements-audit.txt --strict \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
 
   docker-build:
     name: Docker Build Smoke Test
