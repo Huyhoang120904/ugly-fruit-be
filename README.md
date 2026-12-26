@@ -1,6 +1,6 @@
 # UglyFruit Supply — Backend API (`ugly-fruit-be`)
 
-MVP-scope, async-first FastAPI + PostgreSQL backend base source for **UglyFruit Supply** organized in a strict **Layered Architecture** (`models` -> `repositories` -> `services` -> `routers/v1`), using SQLAlchemy 2.0 async (`asyncpg`), Alembic async migrations, RFC 7807 Problem Details errors, and `structlog`.
+MVP-scope, async-first FastAPI + PostgreSQL backend base source for **UglyFruit Supply** organized in a strict **Layered Architecture** (`models` -> `repositories` -> `services` -> `routers/api/v1`), using SQLAlchemy 2.0 async (`asyncpg`), Alembic async migrations, RFC 7807 Problem Details errors, and `structlog`.
 
 ## Tech Stack
 
@@ -22,7 +22,7 @@ src/
   schemas/       # Pydantic v2 DTOs (health, auth, lot)
   repositories/  # Pure async SQLAlchemy repositories (ZERO FastAPI imports)
   services/      # Business logic services delegating persistence strictly to repositories
-  routers/       # Thin HTTP glue (health.py + v1/{auth.py, lots.py})
+  routers/       # Thin HTTP glue (health.py + api/v1/{auth.py, lots.py})
   main.py        # create_app() factory, lifespan, middleware, exception handlers, routers
 alembic/         # async env.py + 0001_initial_mvp_base.py + 0002_auth_revoked_tokens.py
 scripts/         # idempotent seed_pilot.py (4 demo users + 3 Vietnamese mango pilot lots)

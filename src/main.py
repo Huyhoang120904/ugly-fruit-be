@@ -11,8 +11,8 @@ from src.core.database import engine
 from src.core.exceptions import register_exception_handlers
 from src.core.logging import configure_logging, get_logger
 from src.core.middleware import RequestIdMiddleware
+from src.routers.api.v1 import api_v1_router
 from src.routers.health import router as health_router
-from src.routers.v1 import api_v1_router
 
 logger = get_logger(__name__)
 
