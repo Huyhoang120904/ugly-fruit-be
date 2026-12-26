@@ -1,11 +1,12 @@
-"""Shared async test fixtures backed by isolated SQLite databases."""
+"""Shared async test fixtures supporting both SQLite (local) and PostgreSQL (CI)."""
 
+import os
 from collections.abc import AsyncGenerator
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool, StaticPool
 
 from src.auth.models import User  # noqa: F401
 from src.core.database import Base, get_db
@@ -15,14 +16,21 @@ from src.main import create_app
 
 @pytest.fixture
 async def db_session() -> AsyncGenerator[AsyncSession, None]:
-    """Yield an isolated async SQLite session with freshly created schema."""
-    test_engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    async with test_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    """Yield an isolated async DB session (PostgreSQL if TEST_DATABASE_URL set, else SQLite)."""
+    test_db_url = os.getenv("TEST_DATABASE_URL", "").strip()
+    if test_db_url and not test_db_url.startswith("sqlite"):
+        test_engine = create_async_engine(test_db_url, poolclass=NullPool)
+        async with test_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(Base.metadata.create_all)
+    else:
+        test_engine = create_async_engine(
+            test_db_url or "sqlite+aiosqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        async with test_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
 
     session_factory = async_sessionmaker(
         bind=test_engine,

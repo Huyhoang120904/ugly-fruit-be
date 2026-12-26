@@ -1,6 +1,7 @@
 """Tests for Lots lifecycle, idempotent draft_id, grading revisions, and stock reservation."""
 
 import uuid
+from datetime import date
 from decimal import Decimal
 
 import pytest
@@ -8,7 +9,14 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.exceptions import ConflictError
-from src.lots.service import reserve_lot_weight
+from src.lots.constants import Cultivar
+from src.lots.schemas import GradingCardDraftCreate, GradingCardSignRequest, LotCreate
+from src.lots.service import (
+    create_grading_card_draft,
+    create_lot,
+    reserve_lot_weight,
+    sign_grading_card,
+)
 
 
 def _sample_lot_payload(draft_id: uuid.UUID | None = None) -> dict[str, object]:
@@ -169,3 +177,36 @@ async def test_reserve_lot_weight(client: AsyncClient, db_session: AsyncSession)
     full = await reserve_lot_weight(db_session, lot_id, Decimal("550.00"))
     assert full.available_weight_kg == Decimal("0.00")
     assert full.status == "fully_allocated"
+
+
+async def test_same_session_create_draft_and_sign(db_session: AsyncSession) -> None:
+    lot, created = await create_lot(
+        db_session,
+        LotCreate(
+            draft_id=uuid.uuid4(),
+            cultivar=Cultivar.XOAI_KEO,
+            farm_name="HTX Đồng Nai",
+            province="Đồng Nai",
+            harvest_date=date(2026, 12, 26),
+            declared_weight_kg=Decimal("500.00"),
+            crates_total=25,
+        ),
+    )
+    assert created is True
+
+    draft = await create_grading_card_draft(
+        db_session,
+        lot.id,
+        GradingCardDraftCreate(crates_sampled=3, fruits_inspected=50),
+    )
+    assert draft.revision == 1
+    assert draft.low_sample_power is False
+
+    signed = await sign_grading_card(
+        db_session,
+        lot.id,
+        1,
+        GradingCardSignRequest(reviewer_name="Same Session QA"),
+    )
+    assert signed.status == "signed"
+    assert signed.card_sha256 is not None

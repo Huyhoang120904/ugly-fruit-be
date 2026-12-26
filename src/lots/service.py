@@ -191,7 +191,12 @@ async def list_lots(
 
 async def get_lot_detail(db: AsyncSession, lot_id: uuid.UUID) -> Lot:
     """Fetch a single lot with its complete append-only grading card history."""
-    stmt = select(Lot).where(Lot.id == lot_id).options(selectinload(Lot.grading_cards))
+    stmt = (
+        select(Lot)
+        .where(Lot.id == lot_id)
+        .options(selectinload(Lot.grading_cards))
+        .execution_options(populate_existing=True)
+    )
     lot = (await db.execute(stmt)).scalar_one_or_none()
     if lot is None:
         raise NotFoundError(f"Lot '{lot_id}' not found.", code="LOT_NOT_FOUND")
@@ -251,6 +256,7 @@ async def sign_grading_card(
         .where(Lot.id == lot_id)
         .options(selectinload(Lot.grading_cards))
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     lot = (await db.execute(lot_stmt)).scalar_one_or_none()
     if lot is None:
@@ -307,6 +313,7 @@ async def reserve_lot_weight(
         .where(Lot.id == lot_id)
         .options(selectinload(Lot.grading_cards))
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     lot = (await db.execute(stmt)).scalar_one_or_none()
     if lot is None:

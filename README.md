@@ -73,6 +73,19 @@ docker compose up --build -d
 | `POST` | `/api/v1/lots/{lot_id}/grading-cards` | Create next revision draft & compute `low_sample_power` |
 | `POST` | `/api/v1/lots/{lot_id}/grading-cards/{revision}/sign` | Sign revision with canonical SHA-256 hash; supersedes prior signed revision |
 
+## CI/CD & Automation
+
+- **CI (`.github/workflows/ci.yml`)**: runs `ruff check`, `ruff format --check`, `mypy src scripts`, Alembic upgrade/downgrade/upgrade + `scripts.seed_pilot` idempotency + `pytest -v` against a real `postgres:17-alpine` service container, `uvx pip-audit` dependency security scan, and Docker Buildx smoke build.
+- **CD (`.github/workflows/cd.yml`)**: builds & pushes Docker images to `ghcr.io/<owner>/<repo>` on pushes to `main`, `v*` tags, or manual `workflow_dispatch` (`staging`/`production`), with a gated SSH/Docker Compose VPS deploy job (`vars.DEPLOY_ENABLED == 'true'`).
+- **Dependabot (`.github/dependabot.yml`)**: weekly update PRs for `uv`, `docker`, and `github-actions`.
+
+## Pilot Seed Data
+
+```powershell
+# Idempotent seed of 3 Vietnamese mango pilot lots (graded + draft + partially_allocated)
+uv run python -m scripts.seed_pilot
+```
+
 ## Security & Production Note
 
 - `src/auth/dependencies.py` provides `get_current_user` and `require_roles(*roles)` across the 7 UglyFruit MVP roles (`grower`, `qa_reviewer`, `dispatcher`, `buyer`, `gate_receiver`, `driver_token`, `admin`). In this MVP base scaffold, `/api/v1/lots` routes are left accessible for local operations workbench integration; attach `Depends(require_roles(...))` before production exposure.
