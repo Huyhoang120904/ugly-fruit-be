@@ -4,14 +4,69 @@ from enum import StrEnum
 
 
 class UserRole(StrEnum):
-    """Seven UglyFruit MVP operational roles."""
+    """Active UglyFruit platform roles (HTX, factory buyer, QC/QA, internal admin)."""
 
     GROWER = "grower"
-    QA_REVIEWER = "qa_reviewer"
-    DISPATCHER = "dispatcher"
+    FACTORY_BUYER = "factory_buyer"
+    FACTORY_KCS = "factory_kcs"
+    ADMIN = "admin"
+
+
+PUBLIC_SIGNUP_ROLES: frozenset[UserRole] = frozenset(
+    {
+        UserRole.GROWER,
+        UserRole.FACTORY_BUYER,
+    }
+)
+
+
+class OrgType(StrEnum):
+    """Legal/operational organization classifications."""
+
+    COLLECTION_POINT = "collection_point"
+    COOPERATIVE = "cooperative"
+    FACTORY = "factory"
+    PLATFORM_OPS = "platform_ops"
+
+
+class OrgStatus(StrEnum):
+    """Lifecycle status of an organization."""
+
+    PENDING_VERIFICATION = "pending_verification"
+    ACTIVE = "active"
+    SUSPENDED = "suspended"
+    ARCHIVED = "archived"
+
+
+class CollectionPointType(StrEnum):
+    """Collection point archetypes for mango aggregation."""
+
+    VUA = "vua"
+    HTX = "htx"
+    FARM = "farm"
+    AGGREGATION_HUB = "aggregation_hub"
+
+
+class ProcessType(StrEnum):
+    """Factory processing lines."""
+
+    PUREE = "puree"
+    JUICE = "juice"
+    DRIED = "dried"
+    FROZEN = "frozen"
+    FRESH_CUT = "fresh_cut"
+
+
+class MemberRole(StrEnum):
+    """Scoped membership role inside an organization."""
+
+    OWNER = "owner"
+    MANAGER = "manager"
+    FIELD_STAFF = "field_staff"
     BUYER = "buyer"
-    GATE_RECEIVER = "gate_receiver"
-    DRIVER_TOKEN = "driver_token"
+    KCS_REMOTE = "kcs_remote"
+    KCS_GATE = "kcs_gate"
+    KCS_LEAD = "kcs_lead"
     ADMIN = "admin"
 
 

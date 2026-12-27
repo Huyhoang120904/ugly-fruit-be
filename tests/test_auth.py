@@ -1,4 +1,4 @@
-"""Tests for auth registration, login, refresh rotation, logout revocation, and RBAC."""
+"""Tests for auth registration lockdown, login, refresh rotation, logout & RBAC."""
 
 import pytest
 from httpx import AsyncClient
@@ -8,20 +8,58 @@ from src.core.enums import UserRole
 from src.core.exceptions import ForbiddenError
 from src.dependencies.auth import require_roles
 from src.models.user import User
+from src.services.auth_service import AuthService
+
+
+async def test_public_register_blocks_privileged_roles(client: AsyncClient) -> None:
+    for forbidden_role in ("factory_kcs", "admin"):
+        res = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": f"evil-{forbidden_role}@uglyfruit.supply",
+                "password": "StrongPassword123!",
+                "full_name": "Unauthorized Escalation",
+                "role": forbidden_role,
+            },
+        )
+        assert res.status_code == 403, (
+            f"Expected 403 for role={forbidden_role}, got {res.status_code}"
+        )
+        assert res.json()["code"] == "SELF_SIGNUP_ROLE_FORBIDDEN"
+
+    for removed_role in ("logistics_dispatcher", "carrier_ops", "driver_token"):
+        res = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": f"removed-{removed_role}@uglyfruit.supply",
+                "password": "StrongPassword123!",
+                "full_name": "Removed Role",
+                "role": removed_role,
+            },
+        )
+        assert res.status_code == 422, (
+            f"Expected 422 for removed role={removed_role}, got {res.status_code}"
+        )
+        assert res.json()["code"] == "VALIDATION_ERROR"
 
 
 async def test_register_login_refresh_logout_and_me_flow(client: AsyncClient) -> None:
     register_payload = {
-        "email": "qa@uglyfruit.supply",
+        "email": "grower@uglyfruit.supply",
         "password": "StrongPassword123!",
         "full_name": "Nguyen Van A",
-        "role": "qa_reviewer",
+        "phone": "0909111222",
+        "role": "grower",
     }
     register_res = await client.post("/api/v1/auth/register", json=register_payload)
     assert register_res.status_code == 201
     user = register_res.json()
-    assert user["email"] == "qa@uglyfruit.supply"
-    assert user["role"] == "qa_reviewer"
+    assert user["email"] == "grower@uglyfruit.supply"
+    assert user["role"] == "grower"
+    assert user["phone"] == "0909111222"
+    assert user["onboarding_completed"] is False
+    assert user["onboarding_completed_at"] is None
+    assert user["primary_org"] is None
     assert "hashed_password" not in user
 
     dup_res = await client.post("/api/v1/auth/register", json=register_payload)
@@ -34,13 +72,14 @@ async def test_register_login_refresh_logout_and_me_flow(client: AsyncClient) ->
 
     login_res = await client.post(
         "/api/v1/auth/login",
-        json={"email": "qa@uglyfruit.supply", "password": "StrongPassword123!"},
+        json={"email": "grower@uglyfruit.supply", "password": "StrongPassword123!"},
     )
     assert login_res.status_code == 200
     tokens = login_res.json()
     assert tokens["token_type"] == "bearer"
-    assert tokens["user"]["email"] == "qa@uglyfruit.supply"
-    assert tokens["user"]["role"] == "qa_reviewer"
+    assert tokens["user"]["email"] == "grower@uglyfruit.supply"
+    assert tokens["user"]["role"] == "grower"
+    assert tokens["user"]["last_login_at"] is not None
     access_token = tokens["access_token"]
     refresh_token = tokens["refresh_token"]
 
@@ -49,7 +88,8 @@ async def test_register_login_refresh_logout_and_me_flow(client: AsyncClient) ->
         headers={"Authorization": f"Bearer {access_token}"},
     )
     assert me_res.status_code == 200
-    assert me_res.json()["email"] == "qa@uglyfruit.supply"
+    assert me_res.json()["email"] == "grower@uglyfruit.supply"
+    assert me_res.json()["onboarding_completed"] is False
 
     wrong_type_res = await client.get(
         "/api/v1/auth/me",
@@ -58,18 +98,16 @@ async def test_register_login_refresh_logout_and_me_flow(client: AsyncClient) ->
     assert wrong_type_res.status_code == 401
     assert wrong_type_res.json()["code"] == "INVALID_TOKEN_TYPE"
 
-    # Refresh rotates old refresh token into a new pair and returns user profile
     refresh_res = await client.post(
         "/api/v1/auth/refresh",
         json={"refresh_token": refresh_token},
     )
     assert refresh_res.status_code == 200
     rotated = refresh_res.json()
-    assert rotated["user"]["email"] == "qa@uglyfruit.supply"
+    assert rotated["user"]["email"] == "grower@uglyfruit.supply"
     assert rotated["refresh_token"] != refresh_token
     assert rotated["access_token"] != access_token
 
-    # Reusing rotated refresh token fails with 401 TOKEN_REVOKED
     reuse_res = await client.post(
         "/api/v1/auth/refresh",
         json={"refresh_token": refresh_token},
@@ -101,6 +139,97 @@ async def test_register_login_refresh_logout_and_me_flow(client: AsyncClient) ->
     assert revoked_refresh.json()["code"] == "TOKEN_REVOKED"
 
 
+async def test_refresh_only_logout_revokes_token(client: AsyncClient) -> None:
+    await client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "buyer-logout@uglyfruit.supply",
+            "password": "StrongPassword123!",
+            "full_name": "Buyer Logout Test",
+            "role": "factory_buyer",
+        },
+    )
+    login_res = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "buyer-logout@uglyfruit.supply", "password": "StrongPassword123!"},
+    )
+    refresh_token = login_res.json()["refresh_token"]
+
+    # Logout with NO Authorization header (e.g. expired/missing access token)
+    logout_res = await client.post(
+        "/api/v1/auth/logout",
+        json={"refresh_token": refresh_token},
+    )
+    assert logout_res.status_code == 200
+    assert logout_res.json() == {"status": "ok"}
+
+    retry_refresh = await client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_token},
+    )
+    assert retry_refresh.status_code == 401
+    assert retry_refresh.json()["code"] == "TOKEN_REVOKED"
+
+    empty_logout = await client.post("/api/v1/auth/logout", json={})
+    assert empty_logout.status_code == 401
+    assert empty_logout.json()["code"] == "MISSING_TOKEN"
+
+
+async def test_admin_provision_user_rbac(client: AsyncClient, db_session: AsyncSession) -> None:
+    auth_service = AuthService(db_session)
+    await auth_service.create_user(
+        email="admin-prov@uglyfruit.vn",
+        password="StrongPassword123!",
+        full_name="Admin Prov",
+        role=UserRole.ADMIN,
+        mark_onboarded=True,
+    )
+    await auth_service.create_user(
+        email="grower-prov@uglyfruit.vn",
+        password="StrongPassword123!",
+        full_name="Grower Prov",
+        role=UserRole.GROWER,
+        mark_onboarded=False,
+    )
+
+    grower_login = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "grower-prov@uglyfruit.vn", "password": "StrongPassword123!"},
+    )
+    grower_token = grower_login.json()["access_token"]
+    denied = await client.post(
+        "/api/v1/auth/provision-user",
+        headers={"Authorization": f"Bearer {grower_token}"},
+        json={
+            "email": "kcs-blocked@uglyfruit.vn",
+            "password": "StrongPassword123!",
+            "full_name": "KCS Blocked",
+            "role": "factory_kcs",
+        },
+    )
+    assert denied.status_code == 403
+
+    admin_login = await client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin-prov@uglyfruit.vn", "password": "StrongPassword123!"},
+    )
+    admin_token = admin_login.json()["access_token"]
+    created = await client.post(
+        "/api/v1/auth/provision-user",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={
+            "email": "kcs-new@uglyfruit.vn",
+            "password": "StrongPassword123!",
+            "full_name": "KCS Moi",
+            "role": "factory_kcs",
+            "mark_onboarded": True,
+        },
+    )
+    assert created.status_code == 201
+    assert created.json()["role"] == "factory_kcs"
+    assert created.json()["onboarding_completed"] is True
+
+
 async def test_auth_errors_and_validation_problem_detail(client: AsyncClient) -> None:
     missing_res = await client.get("/api/v1/auth/me")
     assert missing_res.status_code == 401
@@ -125,17 +254,17 @@ async def test_auth_errors_and_validation_problem_detail(client: AsyncClient) ->
 
 async def test_require_roles_dependency(db_session: AsyncSession) -> None:
     _ = db_session
-    checker = require_roles(UserRole.QA_REVIEWER, UserRole.ADMIN)
+    checker = require_roles(UserRole.FACTORY_KCS, UserRole.ADMIN)
 
-    qa_user = User(
-        email="qa@example.com",
-        full_name="QA User",
+    kcs_user = User(
+        email="kcs@example.com",
+        full_name="KCS User",
         hashed_password="hashed",
-        role=UserRole.QA_REVIEWER.value,
+        role=UserRole.FACTORY_KCS.value,
         is_active=True,
     )
-    allowed = await checker(qa_user)
-    assert allowed.email == "qa@example.com"
+    allowed = await checker(kcs_user)
+    assert allowed.email == "kcs@example.com"
 
     grower_user = User(
         email="grower@example.com",

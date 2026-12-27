@@ -45,6 +45,24 @@ class Lot(TimestampMixin, Base):
     draft_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), unique=True, index=True, nullable=False
     )
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    collection_point_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("collection_points.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
     cultivar: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     farm_name: Mapped[str] = mapped_column(String(160), nullable=False)
     province: Mapped[str] = mapped_column(String(80), index=True, nullable=False)

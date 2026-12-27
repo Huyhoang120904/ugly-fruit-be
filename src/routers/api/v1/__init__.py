@@ -4,9 +4,11 @@ from fastapi import APIRouter
 
 from src.routers.api.v1.auth import router as auth_router
 from src.routers.api.v1.lots import router as lots_router
+from src.routers.api.v1.onboarding import router as onboarding_router
 
 api_v1_router = APIRouter()
 api_v1_router.include_router(auth_router)
+api_v1_router.include_router(onboarding_router)
 api_v1_router.include_router(lots_router)
 
 __all__ = ["api_v1_router"]

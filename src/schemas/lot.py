@@ -99,6 +99,9 @@ class LotRead(BaseModel):
     lot_code: str
     public_ulid: str
     draft_id: uuid.UUID
+    organization_id: uuid.UUID | None = None
+    collection_point_id: uuid.UUID | None = None
+    created_by_user_id: uuid.UUID | None = None
     cultivar: Cultivar
     farm_name: str
     province: str

@@ -61,6 +61,8 @@ class LotRepository(BaseRepository[Lot]):
         status: LotStatus | None = None,
         cultivar: Cultivar | None = None,
         search: str | None = None,
+        organization_id: uuid.UUID | None = None,
+        created_by_user_id: uuid.UUID | None = None,
         offset: int = 0,
         limit: int = 20,
     ) -> tuple[list[Lot], int]:
@@ -70,6 +72,17 @@ class LotRepository(BaseRepository[Lot]):
             filters.append(Lot.status == status.value)
         if cultivar is not None:
             filters.append(Lot.cultivar == cultivar.value)
+        if organization_id is not None and created_by_user_id is not None:
+            filters.append(
+                or_(
+                    Lot.organization_id == organization_id,
+                    Lot.created_by_user_id == created_by_user_id,
+                )
+            )
+        elif organization_id is not None:
+            filters.append(Lot.organization_id == organization_id)
+        elif created_by_user_id is not None:
+            filters.append(Lot.created_by_user_id == created_by_user_id)
         if search and search.strip():
             pattern = f"%{search.strip()}%"
             filters.append(

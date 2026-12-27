@@ -8,9 +8,10 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.enums import Cultivar
+from src.core.enums import Cultivar, UserRole
 from src.core.exceptions import ConflictError
 from src.schemas.lot import GradingCardDraftCreate, GradingCardSignRequest, LotCreate
+from src.services.auth_service import AuthService
 from src.services.lot_service import LotService
 
 
@@ -27,14 +28,19 @@ def _sample_lot_payload(draft_id: uuid.UUID | None = None) -> dict[str, object]:
     }
 
 
-async def _auth_headers(client: AsyncClient, role: str) -> dict[str, str]:
-    email = f"{role}-{uuid.uuid4().hex[:8]}@uglyfruit.vn"
+async def _auth_headers(
+    client: AsyncClient, db_session: AsyncSession, role: UserRole
+) -> dict[str, str]:
+    email = f"{role.value}-{uuid.uuid4().hex[:8]}@uglyfruit.vn"
     password = "StrongPassword123!"
-    reg = await client.post(
-        "/api/v1/auth/register",
-        json={"email": email, "password": password, "full_name": f"Test {role}", "role": role},
+    auth_service = AuthService(db_session)
+    await auth_service.create_user(
+        email=email,
+        password=password,
+        full_name=f"Test {role.value}",
+        role=role,
+        mark_onboarded=True,
     )
-    assert reg.status_code == 201
     login = await client.post(
         "/api/v1/auth/login",
         json={"email": email, "password": password},
@@ -44,12 +50,17 @@ async def _auth_headers(client: AsyncClient, role: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-async def test_create_lot_and_idempotent_replay(client: AsyncClient) -> None:
-    grower_headers = await _auth_headers(client, "grower")
+async def test_create_lot_and_idempotent_replay(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    grower_headers = await _auth_headers(client, db_session, UserRole.GROWER)
     draft_id = uuid.uuid4()
     payload = _sample_lot_payload(draft_id)
 
-    # Unauthenticated creation fails 401
+    # Unauthenticated reads & writes fail 401 (no public PII leak)
+    unauth_list = await client.get("/api/v1/lots")
+    assert unauth_list.status_code == 401
+
     unauth = await client.post("/api/v1/lots", json=payload)
     assert unauth.status_code == 401
 
@@ -59,6 +70,7 @@ async def test_create_lot_and_idempotent_replay(client: AsyncClient) -> None:
     assert lot["lot_code"] == "LOT-DN-20261226-001"
     assert len(lot["public_ulid"]) == 26
     assert lot["draft_id"] == str(draft_id)
+    assert lot["created_by_user_id"] is not None
     assert lot["declared_weight_kg"] == 850.5
     assert lot["available_weight_kg"] == 850.5
     assert lot["status"] == "awaiting_qa"
@@ -70,24 +82,42 @@ async def test_create_lot_and_idempotent_replay(client: AsyncClient) -> None:
     assert replay.json()["lot_code"] == lot["lot_code"]
     assert replay.json()["public_ulid"] == lot["public_ulid"]
 
-    # Public reads work without auth
+    # Owning grower reads their own lot
     list_res = await client.get(
         "/api/v1/lots",
         params={"cultivar": "xoai_keo", "search": "Xuân Lộc", "page": 1, "page_size": 10},
+        headers=grower_headers,
     )
     assert list_res.status_code == 200
     page = list_res.json()
     assert page["total"] == 1
     assert page["items"][0]["id"] == lot["id"]
 
-    missing_res = await client.get(f"/api/v1/lots/{uuid.uuid4()}")
+    # Second grower cannot see HTX A's lot (list isolated + detail 403)
+    other_grower_headers = await _auth_headers(client, db_session, UserRole.GROWER)
+    other_list = await client.get("/api/v1/lots", headers=other_grower_headers)
+    assert other_list.status_code == 200
+    assert other_list.json()["total"] == 0
+    other_detail = await client.get(f"/api/v1/lots/{lot['id']}", headers=other_grower_headers)
+    assert other_detail.status_code == 403
+    assert other_detail.json()["code"] == "LOT_ACCESS_FORBIDDEN"
+
+    # Factory buyer sees HTX A's real lot
+    buyer_headers = await _auth_headers(client, db_session, UserRole.FACTORY_BUYER)
+    buyer_list = await client.get("/api/v1/lots", headers=buyer_headers)
+    assert buyer_list.status_code == 200
+    assert buyer_list.json()["total"] == 1
+
+    missing_res = await client.get(f"/api/v1/lots/{uuid.uuid4()}", headers=buyer_headers)
     assert missing_res.status_code == 404
     assert missing_res.json()["code"] == "LOT_NOT_FOUND"
 
 
-async def test_grading_card_draft_sign_immutability_and_supersede(client: AsyncClient) -> None:
-    grower_headers = await _auth_headers(client, "grower")
-    qa_headers = await _auth_headers(client, "qa_reviewer")
+async def test_grading_card_draft_sign_immutability_and_supersede(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    grower_headers = await _auth_headers(client, db_session, UserRole.GROWER)
+    qa_headers = await _auth_headers(client, db_session, UserRole.FACTORY_KCS)
 
     lot_res = await client.post("/api/v1/lots", json=_sample_lot_payload(), headers=grower_headers)
     assert lot_res.status_code == 201
@@ -196,7 +226,7 @@ async def test_grading_card_draft_sign_immutability_and_supersede(client: AsyncC
     assert signed_v2["status"] == "signed"
     assert signed_v2["card_sha256"] != signed_v1["card_sha256"]
 
-    detail_res = await client.get(f"/api/v1/lots/{lot_id}")
+    detail_res = await client.get(f"/api/v1/lots/{lot_id}", headers=qa_headers)
     assert detail_res.status_code == 200
     detail = detail_res.json()
     assert detail["status"] == "graded"
@@ -209,8 +239,8 @@ async def test_grading_card_draft_sign_immutability_and_supersede(client: AsyncC
 async def test_reserve_lot_weight_service_and_http_rbac(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    grower_headers = await _auth_headers(client, "grower")
-    buyer_headers = await _auth_headers(client, "buyer")
+    grower_headers = await _auth_headers(client, db_session, UserRole.GROWER)
+    buyer_headers = await _auth_headers(client, db_session, UserRole.FACTORY_BUYER)
 
     lot_res = await client.post("/api/v1/lots", json=_sample_lot_payload(), headers=grower_headers)
     assert lot_res.status_code == 201

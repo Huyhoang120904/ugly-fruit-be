@@ -70,6 +70,9 @@ def to_lot_read(lot: Lot) -> LotRead:
         lot_code=lot.lot_code,
         public_ulid=lot.public_ulid,
         draft_id=lot.draft_id,
+        organization_id=lot.organization_id,
+        collection_point_id=lot.collection_point_id,
+        created_by_user_id=lot.created_by_user_id,
         cultivar=Cultivar(lot.cultivar),
         farm_name=lot.farm_name,
         province=lot.province,
@@ -106,7 +109,14 @@ class LotService:
         count = await self.lot_repo.count_by_code_prefix(prefix)
         return format_lot_code(province, harvest_date, count + 1)
 
-    async def create_lot(self, payload: LotCreate) -> tuple[Lot, bool]:
+    async def create_lot(
+        self,
+        payload: LotCreate,
+        *,
+        organization_id: uuid.UUID | None = None,
+        collection_point_id: uuid.UUID | None = None,
+        created_by_user_id: uuid.UUID | None = None,
+    ) -> tuple[Lot, bool]:
         """Create a lot idempotently keyed by offline PWA draft_id."""
         existing = await self.lot_repo.get_by_draft_id(payload.draft_id)
         if existing is not None:
@@ -117,6 +127,9 @@ class LotService:
             lot_code=lot_code,
             public_ulid=generate_ulid(),
             draft_id=payload.draft_id,
+            organization_id=organization_id,
+            collection_point_id=collection_point_id,
+            created_by_user_id=created_by_user_id,
             cultivar=payload.cultivar.value,
             farm_name=payload.farm_name.strip(),
             province=payload.province.strip(),
@@ -149,6 +162,8 @@ class LotService:
         status: LotStatus | None = None,
         cultivar: Cultivar | None = None,
         search: str | None = None,
+        organization_id: uuid.UUID | None = None,
+        created_by_user_id: uuid.UUID | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> PaginatedResponse[LotRead]:
@@ -158,6 +173,8 @@ class LotService:
             status=status,
             cultivar=cultivar,
             search=search,
+            organization_id=organization_id,
+            created_by_user_id=created_by_user_id,
             offset=offset,
             limit=page_size,
         )

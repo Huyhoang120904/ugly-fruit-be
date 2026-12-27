@@ -6,9 +6,11 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Query, Response, status
 
 from src.core.enums import Cultivar, LotStatus, UserRole
-from src.dependencies.auth import require_roles
+from src.core.exceptions import ForbiddenError
+from src.dependencies.auth import get_current_user, require_roles
 from src.dependencies.db import DbSession
 from src.models.user import User
+from src.repositories.identity_repository import OrganizationMemberRepository
 from src.schemas.lot import (
     GradingCardDraftCreate,
     GradingCardRead,
@@ -24,21 +26,45 @@ from src.utils.pagination import PaginatedResponse
 router = APIRouter(prefix="/lots", tags=["Lots"])
 
 
+def _can_grower_view_lot(
+    *,
+    current_user: User,
+    lot_org_id: uuid.UUID | None,
+    lot_creator_id: uuid.UUID | None,
+) -> bool:
+    if lot_creator_id is not None and lot_creator_id == current_user.id:
+        return True
+    return (
+        current_user.primary_org_id is not None
+        and lot_org_id is not None
+        and lot_org_id == current_user.primary_org_id
+    )
+
+
 @router.get("", response_model=PaginatedResponse[LotRead])
 async def get_lots(
     db: DbSession,
+    current_user: Annotated[User, Depends(get_current_user)],
     lot_status: Annotated[LotStatus | None, Query(alias="status")] = None,
     cultivar: Cultivar | None = None,
     search: Annotated[str | None, Query(max_length=120)] = None,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> PaginatedResponse[LotRead]:
-    """List intake lots with pagination, filters, and eager-loaded latest grading card."""
+    """List lots scoped strictly by organization/creator for growers; open to buyers/admins."""
     service = LotService(db)
+    org_filter: uuid.UUID | None = None
+    creator_filter: uuid.UUID | None = None
+    if current_user.role == UserRole.GROWER.value:
+        org_filter = current_user.primary_org_id
+        creator_filter = current_user.id
+
     return await service.list_lots(
         status=lot_status,
         cultivar=cultivar,
         search=search,
+        organization_id=org_filter,
+        created_by_user_id=creator_filter,
         page=page,
         page_size=page_size,
     )
@@ -49,31 +75,49 @@ async def post_lot(
     payload: LotCreate,
     response: Response,
     db: DbSession,
-    _current_user: Annotated[
+    current_user: Annotated[
         User,
         Depends(
             require_roles(
                 UserRole.GROWER,
-                UserRole.QA_REVIEWER,
-                UserRole.DISPATCHER,
+                UserRole.FACTORY_KCS,
                 UserRole.ADMIN,
             )
         ),
     ],
 ) -> LotRead:
-    """Create a new lot idempotently via draft_id (201 created, 200 idempotent replay)."""
+    """Create a new lot idempotently via draft_id stamped with real org/user ownership."""
+    member = await OrganizationMemberRepository(db).get_primary_for_user(current_user.id)
     service = LotService(db)
-    lot, created = await service.create_lot(payload)
+    lot, created = await service.create_lot(
+        payload,
+        organization_id=current_user.primary_org_id,
+        collection_point_id=member.scoped_collection_point_id if member is not None else None,
+        created_by_user_id=current_user.id,
+    )
     if not created:
         response.status_code = status.HTTP_200_OK
     return to_lot_read(lot)
 
 
 @router.get("/{lot_id}", response_model=LotDetailRead)
-async def get_lot(lot_id: uuid.UUID, db: DbSession) -> LotDetailRead:
-    """Return full lot details including append-only grading card revision history."""
+async def get_lot(
+    lot_id: uuid.UUID,
+    db: DbSession,
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> LotDetailRead:
+    """Return full lot details enforcing grower ownership scope."""
     service = LotService(db)
     lot = await service.get_lot_detail(lot_id)
+    if current_user.role == UserRole.GROWER.value and not _can_grower_view_lot(
+        current_user=current_user,
+        lot_org_id=lot.organization_id,
+        lot_creator_id=lot.created_by_user_id,
+    ):
+        raise ForbiddenError(
+            "Bạn không có quyền xem lô hàng thuộc HTX/nhà vườn khác.",
+            code="LOT_ACCESS_FORBIDDEN",
+        )
     return to_lot_detail_read(lot)
 
 
@@ -88,7 +132,7 @@ async def post_grading_card_draft(
     db: DbSession,
     _current_user: Annotated[
         User,
-        Depends(require_roles(UserRole.QA_REVIEWER, UserRole.ADMIN)),
+        Depends(require_roles(UserRole.FACTORY_KCS, UserRole.ADMIN)),
     ],
 ) -> GradingCardRead:
     """Create the next grading card revision draft and compute sample power flag."""
@@ -108,7 +152,7 @@ async def post_sign_grading_card(
     db: DbSession,
     _current_user: Annotated[
         User,
-        Depends(require_roles(UserRole.QA_REVIEWER, UserRole.ADMIN)),
+        Depends(require_roles(UserRole.FACTORY_KCS, UserRole.ADMIN)),
     ],
 ) -> GradingCardRead:
     """Sign a draft grading card with canonical SHA-256 hash and mark prior signed superseded."""
@@ -124,7 +168,12 @@ async def post_reserve_lot_weight(
     db: DbSession,
     _current_user: Annotated[
         User,
-        Depends(require_roles(UserRole.BUYER, UserRole.DISPATCHER, UserRole.ADMIN)),
+        Depends(
+            require_roles(
+                UserRole.FACTORY_BUYER,
+                UserRole.ADMIN,
+            )
+        ),
     ],
 ) -> LotRead:
     """Atomically reserve available weight for factory processing using SELECT ... FOR UPDATE."""

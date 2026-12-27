@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -33,6 +33,17 @@ class Settings(BaseSettings):
     JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
     LOG_LEVEL: str = "INFO"
+
+    @model_validator(mode="after")
+    def validate_production_secret(self) -> "Settings":
+        """Reject weak or placeholder JWT secrets when running in production."""
+        if self.APP_ENV == "production":
+            lowered = self.JWT_SECRET_KEY.lower()
+            if len(self.JWT_SECRET_KEY) < 32 or "change-me" in lowered or "dev-only" in lowered:
+                raise ValueError(
+                    "JWT_SECRET_KEY must be a strong random secret (>= 32 chars) in production."
+                )
+        return self
 
 
 @lru_cache(maxsize=1)
