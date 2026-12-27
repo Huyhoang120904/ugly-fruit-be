@@ -20,6 +20,7 @@ from src.core.enums import (
     OrgType,
     UserRole,
 )
+from src.core.exceptions import NotFoundError, ServiceUnavailableError
 from src.models.identity import CollectionPoint, Factory, Organization, OrganizationMember
 from src.models.lot import Lot
 from src.models.vietmap import VietMapRouteSnapshot
@@ -614,6 +615,24 @@ async def test_vietmap_status_and_tile_proxy(
     assert tile1 == FAKE_PNG_BYTES
     assert tile2 == FAKE_PNG_BYTES
     assert fetch_calls == {"primary": 1, "fallback": 1}
+
+    # Both endpoints returning 404 yields NotFoundError (VIETMAP_TILE_NOT_FOUND), not 503.
+    def not_found_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(not_found_handler)) as mock_client:
+        with pytest.raises(NotFoundError) as nf_exc:
+            await service.fetch_tile_png("tm", 13, 6893, 921, http_client=mock_client)
+    assert nf_exc.value.code == "VIETMAP_TILE_NOT_FOUND"
+
+    # Non-404 upstream failure yields ServiceUnavailableError (VIETMAP_TILE_UNAVAILABLE).
+    def err_503_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(err_503_handler)) as mock_client:
+        with pytest.raises(ServiceUnavailableError) as err_exc:
+            await service.fetch_tile_png("tm", 10, 817, 481, http_client=mock_client)
+    assert err_exc.value.code == "VIETMAP_TILE_UNAVAILABLE"
 
     # Verify FastAPI tile route streams binary image/png + Cache-Control header.
     async def _fake_fetch(*_args: Any, **_kwargs: Any) -> bytes:

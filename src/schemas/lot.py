@@ -84,6 +84,7 @@ class LotCreate(BaseModel):
     cultivar: Cultivar
     farm_name: str = Field(min_length=2, max_length=160)
     province: str = Field(min_length=2, max_length=80)
+    province_code: str | None = Field(default=None, max_length=16)
     harvest_date: date
     declared_weight_kg: Decimal = Field(gt=0, decimal_places=2)
     crates_total: int = Field(gt=0)

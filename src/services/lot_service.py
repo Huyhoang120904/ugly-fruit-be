@@ -22,6 +22,7 @@ from src.schemas.lot import (
     LotDetailRead,
     LotRead,
 )
+from src.services.location_service import LocationService
 from src.utils.hashing import canonical_sha256
 from src.utils.identifiers import format_lot_code, generate_ulid, province_to_code
 from src.utils.pagination import PaginatedResponse, calculate_offset
@@ -122,7 +123,13 @@ class LotService:
         if existing is not None:
             return existing, False
 
-        lot_code = await self._next_lot_code(payload.province, payload.harvest_date)
+        resolved_province, _ = LocationService().resolve_names(
+            province=payload.province,
+            province_code=payload.province_code,
+        )
+        province_name = (resolved_province or payload.province).strip()
+
+        lot_code = await self._next_lot_code(province_name, payload.harvest_date)
         lot = Lot(
             lot_code=lot_code,
             public_ulid=generate_ulid(),
@@ -132,7 +139,7 @@ class LotService:
             created_by_user_id=created_by_user_id,
             cultivar=payload.cultivar.value,
             farm_name=payload.farm_name.strip(),
-            province=payload.province.strip(),
+            province=province_name,
             harvest_date=payload.harvest_date,
             declared_weight_kg=payload.declared_weight_kg,
             available_weight_kg=payload.declared_weight_kg,

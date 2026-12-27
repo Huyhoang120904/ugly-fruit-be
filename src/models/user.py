@@ -36,6 +36,7 @@ class User(TimestampMixin, Base):
         default=UserRole.GROWER.value,
     )
     phone: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    avatar_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     primary_org_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("organizations.id", ondelete="SET NULL"),

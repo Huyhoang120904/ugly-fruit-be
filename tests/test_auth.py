@@ -4,6 +4,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.config import get_settings
 from src.core.enums import UserRole
 from src.core.exceptions import ForbiddenError
 from src.dependencies.auth import require_roles
@@ -276,3 +277,92 @@ async def test_require_roles_dependency(db_session: AsyncSession) -> None:
     with pytest.raises(ForbiddenError) as exc_info:
         await checker(grower_user)
     assert exc_info.value.code == "INSUFFICIENT_ROLE"
+
+
+async def test_bootstrap_user_with_provision_secret(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = {
+        "email": "qa-bootstrap@uglyfruit.vn",
+        "password": "StrongPassword123!",
+        "full_name": "QA Bootstrap",
+        "role": "factory_kcs",
+    }
+
+    try:
+        # Disabled when USER_PROVISION_SECRET_KEY is unset/empty
+        monkeypatch.setenv("USER_PROVISION_SECRET_KEY", "")
+        get_settings.cache_clear()
+        disabled_res = await client.post(
+            "/api/v1/auth/bootstrap-user",
+            headers={"X-Provision-Secret": "anything"},
+            json=payload,
+        )
+        assert disabled_res.status_code == 403
+        assert disabled_res.json()["code"] == "PROVISIONING_DISABLED"
+
+        # Enable with a valid test secret
+        secret = "test-provision-secret-key-at-least-32-chars"
+        monkeypatch.setenv("USER_PROVISION_SECRET_KEY", secret)
+        get_settings.cache_clear()
+
+        # Missing header
+        missing_res = await client.post("/api/v1/auth/bootstrap-user", json=payload)
+        assert missing_res.status_code == 401
+        assert missing_res.json()["code"] == "MISSING_PROVISION_SECRET"
+
+        # Wrong header
+        wrong_res = await client.post(
+            "/api/v1/auth/bootstrap-user",
+            headers={"X-Provision-Secret": "wrong-secret"},
+            json=payload,
+        )
+        assert wrong_res.status_code == 403
+        assert wrong_res.json()["code"] == "INVALID_PROVISION_SECRET"
+
+        # Valid header creates factory_kcs user marked onboarded
+        created_qa = await client.post(
+            "/api/v1/auth/bootstrap-user",
+            headers={"X-Provision-Secret": secret},
+            json=payload,
+        )
+        assert created_qa.status_code == 201
+        qa_user = created_qa.json()
+        assert qa_user["email"] == "qa-bootstrap@uglyfruit.vn"
+        assert qa_user["role"] == "factory_kcs"
+        assert qa_user["onboarding_completed"] is True
+
+        # Login succeeds with the bootstrapped QA user
+        qa_login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "qa-bootstrap@uglyfruit.vn", "password": "StrongPassword123!"},
+        )
+        assert qa_login.status_code == 200
+        assert qa_login.json()["user"]["role"] == "factory_kcs"
+
+        # Valid header also creates admin user
+        created_admin = await client.post(
+            "/api/v1/auth/bootstrap-user",
+            headers={"X-Provision-Secret": secret},
+            json={
+                "email": "admin-bootstrap@uglyfruit.vn",
+                "password": "StrongPassword123!",
+                "full_name": "Admin Bootstrap",
+                "role": "admin",
+            },
+        )
+        assert created_admin.status_code == 201
+        assert created_admin.json()["role"] == "admin"
+        assert created_admin.json()["onboarding_completed"] is True
+
+        # Duplicate email with valid secret returns 409
+        dup_res = await client.post(
+            "/api/v1/auth/bootstrap-user",
+            headers={"X-Provision-Secret": secret},
+            json=payload,
+        )
+        assert dup_res.status_code == 409
+        assert dup_res.json()["code"] == "EMAIL_ALREADY_EXISTS"
+    finally:
+        get_settings.cache_clear()
