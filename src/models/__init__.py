@@ -9,6 +9,7 @@ from src.models.identity import (
 )
 from src.models.lot import GradingCardRevision, Lot
 from src.models.user import RevokedToken, User
+from src.models.vietmap import VietMapRouteSnapshot
 
 __all__ = [
     "Base",
@@ -20,4 +21,5 @@ __all__ = [
     "OrganizationMember",
     "RevokedToken",
     "User",
+    "VietMapRouteSnapshot",
 ]

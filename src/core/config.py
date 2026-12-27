@@ -34,6 +34,16 @@ class Settings(BaseSettings):
 
     LOG_LEVEL: str = "INFO"
 
+    VIETMAP_KEY: str | None = None
+    VIETMAP_SERVICES_KEY: str | None = None
+    VIETMAP_BASE_URL: str = "https://maps.vietmap.vn"
+    OSRM_FALLBACK_URL: str = "https://router.project-osrm.org"
+
+    @property
+    def vietmap_routing_key(self) -> str | None:
+        """Return Services-capable VietMap key when configured, else Tilemap key."""
+        return (self.VIETMAP_SERVICES_KEY or self.VIETMAP_KEY or "").strip() or None
+
     @model_validator(mode="after")
     def validate_production_secret(self) -> "Settings":
         """Reject weak or placeholder JWT secrets when running in production."""
