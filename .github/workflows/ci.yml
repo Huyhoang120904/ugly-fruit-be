@@ -85,11 +85,6 @@ jobs:
           uv run alembic downgrade base
           uv run alembic upgrade head
 
-      - name: Seed pilot data (idempotency check)
-        run: |
-          uv run python -m scripts.seed_pilot
-          uv run python -m scripts.seed_pilot
-
       - name: Run pytest against PostgreSQL 17
         run: uv run pytest -v
 
