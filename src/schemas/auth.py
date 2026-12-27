@@ -100,6 +100,8 @@ class UserRead(BaseModel):
     email: EmailStr
     full_name: str
     phone: str | None = None
+    avatar_key: str | None = None
+    avatar_url: str | None = None
     role: UserRole
     primary_org_id: uuid.UUID | None = None
     is_active: bool

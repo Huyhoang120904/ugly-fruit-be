@@ -1,12 +1,14 @@
 """FastAPI authentication and RBAC dependencies backed by repositories."""
 
+import secrets
 import uuid
 from collections.abc import Callable, Coroutine
 from typing import Annotated, Any
 
-from fastapi import Depends
+from fastapi import Depends, Header
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from src.core.config import get_settings
 from src.core.enums import UserRole
 from src.core.exceptions import ForbiddenError, UnauthorizedError
 from src.core.security import decode_token
@@ -60,3 +62,32 @@ def require_roles(
         return current_user
 
     return _check_role
+
+
+async def require_provision_secret(
+    x_provision_secret: Annotated[
+        str | None,
+        Header(
+            alias="X-Provision-Secret",
+            description="Secret key required to bootstrap or provision user accounts.",
+        ),
+    ] = None,
+) -> None:
+    """Validate the X-Provision-Secret header using constant-time comparison."""
+    configured = (get_settings().USER_PROVISION_SECRET_KEY or "").strip()
+    if not configured:
+        raise ForbiddenError(
+            "Secret-key user provisioning is disabled.",
+            code="PROVISIONING_DISABLED",
+        )
+    provided = (x_provision_secret or "").strip()
+    if not provided:
+        raise UnauthorizedError(
+            "Missing X-Provision-Secret header.",
+            code="MISSING_PROVISION_SECRET",
+        )
+    if not secrets.compare_digest(provided.encode("utf-8"), configured.encode("utf-8")):
+        raise ForbiddenError(
+            "Invalid provisioning secret key.",
+            code="INVALID_PROVISION_SECRET",
+        )

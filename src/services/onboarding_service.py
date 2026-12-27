@@ -33,6 +33,7 @@ from src.schemas.onboarding import (
     ProfileOnboardingRequest,
 )
 from src.services.auth_service import pick_primary_membership, to_user_read
+from src.services.location_service import LocationService
 
 
 def _short_token(length: int = 6) -> str:
@@ -59,7 +60,12 @@ def _province_code(province: str) -> str:
     for key, code in mapping.items():
         if key in normalized:
             return code
-    letters = "".join(ch for ch in normalized if ch.isalpha())
+    cleaned = normalized
+    for prefix in ("THÀNH PHỐ ", "THANH PHO ", "TP. ", "TP ", "TỈNH ", "TINH "):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+            break
+    letters = "".join(ch for ch in cleaned if ch.isalpha())
     return (letters[:2] or "VN").ljust(2, "X")
 
 
@@ -178,7 +184,15 @@ class OnboardingService:
         """Create or update grower organization, collection_point, and primary membership."""
         loaded = await self._load_user(user.id)
         is_new = loaded.onboarding_completed_at is None
-        prov_code = _province_code(payload.province)
+        resolved_province, resolved_commune = LocationService().resolve_names(
+            province=payload.province,
+            province_code=payload.province_code,
+            ward=payload.commune,
+            ward_code=payload.ward_code,
+        )
+        province_name = (resolved_province or payload.province).strip()
+        commune_name = (resolved_commune or payload.commune).strip()
+        prov_code = _province_code(province_name)
 
         org = loaded.primary_org
         if org is None:
@@ -191,8 +205,8 @@ class OnboardingService:
                 contact_phone=_clean_opt(payload.org_contact_phone)
                 or _clean_opt(payload.contact_phone),
                 address_detail=_clean_opt(payload.org_address_detail),
-                province=payload.province.strip(),
-                commune=_clean_opt(payload.commune),
+                province=province_name,
+                commune=_clean_opt(commune_name),
                 is_verified=False,
                 status=OrgStatus.PENDING_VERIFICATION.value,
             )
@@ -205,18 +219,22 @@ class OnboardingService:
             org.establishment_code = _clean_opt(payload.establishment_code)
             org.contact_phone = _clean_opt(payload.org_contact_phone) or org.contact_phone
             org.address_detail = _clean_opt(payload.org_address_detail)
-            org.province = payload.province.strip()
-            org.commune = _clean_opt(payload.commune)
+            org.province = province_name
+            org.commune = _clean_opt(commune_name)
 
         cp = await self.cp_repo.get_first_by_org(org.id)
-        point_commune = (_clean_opt(payload.point_commune) or payload.commune).strip()
+        point_commune = (
+            commune_name
+            if payload.ward_code
+            else (_clean_opt(payload.point_commune) or commune_name).strip()
+        )
         if cp is None:
             cp = CollectionPoint(
                 organization_id=org.id,
                 point_code=f"CP-{prov_code}-{_short_token(4)}",
                 name=payload.point_name.strip(),
                 point_type=payload.point_type.value,
-                province=payload.province.strip(),
+                province=province_name,
                 district=_clean_opt(payload.district),
                 commune=point_commune,
                 address_detail=_clean_opt(payload.point_address_detail)
@@ -240,7 +258,7 @@ class OnboardingService:
         else:
             cp.name = payload.point_name.strip()
             cp.point_type = payload.point_type.value
-            cp.province = payload.province.strip()
+            cp.province = province_name
             cp.district = _clean_opt(payload.district)
             cp.commune = point_commune
             cp.address_detail = _clean_opt(payload.point_address_detail)
@@ -279,7 +297,15 @@ class OnboardingService:
         """Create or update factory organization, factory profile, and buyer membership."""
         loaded = await self._load_user(user.id)
         is_new = loaded.onboarding_completed_at is None
-        prov_code = _province_code(payload.province)
+        resolved_province, resolved_commune = LocationService().resolve_names(
+            province=payload.province,
+            province_code=payload.province_code,
+            ward=payload.commune,
+            ward_code=payload.ward_code,
+        )
+        province_name = (resolved_province or payload.province).strip()
+        commune_name = _clean_opt(resolved_commune)
+        prov_code = _province_code(province_name)
 
         org = loaded.primary_org
         if org is None:
@@ -292,8 +318,8 @@ class OnboardingService:
                 contact_phone=_clean_opt(payload.org_contact_phone)
                 or _clean_opt(payload.contact_phone),
                 address_detail=_clean_opt(payload.org_address_detail),
-                province=payload.province.strip(),
-                commune=_clean_opt(payload.commune),
+                province=province_name,
+                commune=commune_name,
                 is_verified=False,
                 status=OrgStatus.PENDING_VERIFICATION.value,
             )
@@ -306,8 +332,8 @@ class OnboardingService:
             org.establishment_code = _clean_opt(payload.establishment_code)
             org.contact_phone = _clean_opt(payload.org_contact_phone) or org.contact_phone
             org.address_detail = _clean_opt(payload.org_address_detail)
-            org.province = payload.province.strip()
-            org.commune = _clean_opt(payload.commune)
+            org.province = province_name
+            org.commune = commune_name
 
         windows_json: list[dict[str, Any]] = [
             w.model_dump(exclude_none=True) for w in payload.receiving_windows
@@ -321,9 +347,13 @@ class OnboardingService:
                 organization_id=org.id,
                 factory_code=f"FAC-{prov_code}-{_short_token(4)}",
                 name=payload.factory_name.strip(),
-                province=payload.province.strip(),
+                province=province_name,
                 district=_clean_opt(payload.district),
-                commune=_clean_opt(payload.factory_commune) or _clean_opt(payload.commune),
+                commune=(
+                    commune_name
+                    if payload.ward_code
+                    else (_clean_opt(payload.factory_commune) or commune_name)
+                ),
                 address_detail=_clean_opt(payload.factory_address_detail)
                 or _clean_opt(payload.org_address_detail),
                 geo_lat=payload.geo_lat,
@@ -344,9 +374,13 @@ class OnboardingService:
             await self.factory_repo.flush()
         else:
             factory.name = payload.factory_name.strip()
-            factory.province = payload.province.strip()
+            factory.province = province_name
             factory.district = _clean_opt(payload.district)
-            factory.commune = _clean_opt(payload.factory_commune) or _clean_opt(payload.commune)
+            factory.commune = (
+                commune_name
+                if payload.ward_code
+                else (_clean_opt(payload.factory_commune) or commune_name)
+            )
             factory.address_detail = _clean_opt(payload.factory_address_detail)
             factory.geo_lat = payload.geo_lat
             factory.geo_lng = payload.geo_lng

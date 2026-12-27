@@ -98,7 +98,9 @@ class GrowerOnboardingRequest(BaseModel):
     org_contact_phone: str | None = Field(default=None, max_length=24)
     org_address_detail: str | None = Field(default=None, max_length=500)
     province: str = Field(min_length=2, max_length=80)
+    province_code: str | None = Field(default=None, max_length=16)
     commune: str = Field(min_length=2, max_length=80)
+    ward_code: str | None = Field(default=None, max_length=16)
 
     point_name: str = Field(min_length=2, max_length=160)
     point_type: CollectionPointType = CollectionPointType.VUA
@@ -128,7 +130,9 @@ class FactoryOnboardingRequest(BaseModel):
     org_contact_phone: str | None = Field(default=None, max_length=24)
     org_address_detail: str | None = Field(default=None, max_length=500)
     province: str = Field(min_length=2, max_length=80)
+    province_code: str | None = Field(default=None, max_length=16)
     commune: str | None = Field(default=None, max_length=80)
+    ward_code: str | None = Field(default=None, max_length=16)
 
     factory_name: str = Field(min_length=2, max_length=160)
     district: str | None = Field(default=None, max_length=80)

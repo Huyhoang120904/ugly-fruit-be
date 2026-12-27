@@ -7,7 +7,12 @@ from fastapi.security import HTTPAuthorizationCredentials
 
 from src.core.enums import UserRole
 from src.core.exceptions import UnauthorizedError
-from src.dependencies.auth import bearer_scheme, get_current_user, require_roles
+from src.dependencies.auth import (
+    bearer_scheme,
+    get_current_user,
+    require_provision_secret,
+    require_roles,
+)
 from src.dependencies.db import DbSession
 from src.models.user import User
 from src.schemas.auth import (
@@ -20,6 +25,7 @@ from src.schemas.auth import (
     UserCreate,
     UserRead,
 )
+from src.schemas.media import UpdateAvatarRequest
 from src.services.auth_service import AuthService, to_user_read
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
@@ -44,6 +50,22 @@ async def provision_user(
     _admin: Annotated[User, Depends(require_roles(UserRole.ADMIN))],
 ) -> UserRead:
     """Admin-only endpoint to provision internal or QC/QA (factory_kcs) scoped accounts."""
+    service = AuthService(db)
+    user = await service.provision_user(payload)
+    return to_user_read(user)
+
+
+@router.post(
+    "/bootstrap-user",
+    response_model=UserRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_provision_secret)],
+)
+async def bootstrap_user(
+    payload: AdminProvisionUserRequest,
+    db: DbSession,
+) -> UserRead:
+    """Create any user account (including factory_kcs / admin) using X-Provision-Secret."""
     service = AuthService(db)
     user = await service.provision_user(payload)
     return to_user_read(user)
@@ -95,3 +117,26 @@ async def read_me(
     service = AuthService(db)
     loaded = await service.get_user_with_identity(current_user.id)
     return to_user_read(loaded if loaded is not None else current_user)
+
+
+@router.put("/me/avatar", response_model=UserRead)
+async def update_my_avatar(
+    payload: UpdateAvatarRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: DbSession,
+) -> UserRead:
+    """Confirm an uploaded WebP object_key as the current user's profile avatar."""
+    service = AuthService(db)
+    updated = await service.update_avatar(current_user.id, payload.object_key)
+    return to_user_read(updated)
+
+
+@router.delete("/me/avatar", response_model=UserRead)
+async def delete_my_avatar(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: DbSession,
+) -> UserRead:
+    """Remove the current user's profile avatar and clean up the stored WebP object."""
+    service = AuthService(db)
+    updated = await service.delete_avatar(current_user.id)
+    return to_user_read(updated)

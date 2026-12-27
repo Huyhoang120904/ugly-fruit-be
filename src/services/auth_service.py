@@ -34,6 +34,7 @@ from src.schemas.auth import (
     UserCreate,
     UserRead,
 )
+from src.services.r2_storage_service import R2StorageService
 
 
 def pick_primary_membership(user: User) -> OrganizationMember | None:
@@ -63,6 +64,8 @@ def to_user_read(user: User) -> UserRead:
         email=user.email,
         full_name=user.full_name,
         phone=user.phone,
+        avatar_key=user.avatar_key,
+        avatar_url=R2StorageService().build_public_url(user.avatar_key),
         role=UserRole(user.role),
         primary_org_id=user.primary_org_id,
         is_active=user.is_active,
@@ -337,3 +340,51 @@ class AuthService:
                 await self.revoked_repo.commit()
             except IntegrityError:
                 await self.revoked_repo.rollback()
+
+    async def update_avatar(
+        self,
+        user_id: uuid.UUID,
+        object_key: str,
+        *,
+        storage: R2StorageService | None = None,
+    ) -> User:
+        """Verify uploaded WebP avatar ownership/existence, save key, and remove old avatar."""
+        store = storage or R2StorageService()
+        safe_key = store.validate_avatar_key_owner(object_key, user_id)
+        await store.verify_uploaded_object(safe_key)
+
+        user = await self.user_repo.get_by_uuid_with_identity(user_id)
+        if user is None or not user.is_active:
+            raise UnauthorizedError("User not found or inactive.", code="USER_INACTIVE")
+
+        old_key = user.avatar_key
+        user.avatar_key = safe_key
+        await self.user_repo.commit()
+
+        if old_key and old_key != safe_key:
+            await store.delete_object(old_key)
+
+        loaded = await self.user_repo.get_by_uuid_with_identity(user.id)
+        return loaded if loaded is not None else user
+
+    async def delete_avatar(
+        self,
+        user_id: uuid.UUID,
+        *,
+        storage: R2StorageService | None = None,
+    ) -> User:
+        """Clear the authenticated user's avatar key and best-effort delete the old object."""
+        store = storage or R2StorageService()
+        user = await self.user_repo.get_by_uuid_with_identity(user_id)
+        if user is None or not user.is_active:
+            raise UnauthorizedError("User not found or inactive.", code="USER_INACTIVE")
+
+        old_key = user.avatar_key
+        user.avatar_key = None
+        await self.user_repo.commit()
+
+        if old_key:
+            await store.delete_object(old_key)
+
+        loaded = await self.user_repo.get_by_uuid_with_identity(user.id)
+        return loaded if loaded is not None else user

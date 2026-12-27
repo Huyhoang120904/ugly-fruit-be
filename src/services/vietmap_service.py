@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.config import Settings, get_settings
 from src.core.database import utc_now
-from src.core.exceptions import BadRequestError, ServiceUnavailableError
+from src.core.exceptions import BadRequestError, NotFoundError, ServiceUnavailableError
 from src.core.logging import get_logger
 from src.models.vietmap import VietMapRouteSnapshot
 from src.schemas.consolidation import RoutingProvider, TileStyle
@@ -395,11 +395,13 @@ class VietMapService:
 
         owns_client = http_client is None
         client = http_client or httpx.AsyncClient(timeout=10.0)
+        saw_non_404_failure = False
         try:
             for endpoint_label, url in candidates:
                 try:
                     response = await client.get(url, params={"apikey": api_key})
                 except httpx.HTTPError as exc:
+                    saw_non_404_failure = True
                     logger.warning(
                         "vietmap_tile_request_error",
                         endpoint=endpoint_label,
@@ -419,6 +421,8 @@ class VietMapService:
                         _tile_lru_cache.popitem(last=False)
                     return tile_bytes
 
+                if response.status_code != 404:
+                    saw_non_404_failure = True
                 logger.warning(
                     "vietmap_tile_bad_response",
                     endpoint=endpoint_label,
@@ -432,6 +436,11 @@ class VietMapService:
             if owns_client:
                 await client.aclose()
 
+        if not saw_non_404_failure:
+            raise NotFoundError(
+                "Tile không nằm trong vùng phủ sóng của VietMap.",
+                code="VIETMAP_TILE_NOT_FOUND",
+            )
         raise ServiceUnavailableError(
             "Không thể tải tile PNG từ VietMap.",
             code="VIETMAP_TILE_UNAVAILABLE",
