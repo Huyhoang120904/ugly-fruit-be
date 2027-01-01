@@ -8,11 +8,17 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
 
 from src.core.enums import Cultivar, GradingCardStatus, LotStatus, SpecEvaluationStatus
+from src.schemas.common import OffsetDateTime, UtcDateTime
+from src.schemas.consolidation import RipenessProfile
 
 WeightKg = Annotated[
     Decimal,
     PlainSerializer(lambda v: float(v), return_type=float, when_used="json"),
 ]
+
+
+DeclaredWeightKg = Annotated[Decimal, Field(gt=0, le=50_000, decimal_places=2)]
+CratesTotal = Annotated[int, Field(gt=0, le=5_000)]
 
 
 class PhysicalMeasurement(BaseModel):
@@ -86,8 +92,10 @@ class LotCreate(BaseModel):
     province: str = Field(min_length=2, max_length=80)
     province_code: str | None = Field(default=None, max_length=16)
     harvest_date: date
-    declared_weight_kg: Decimal = Field(gt=0, decimal_places=2)
-    crates_total: int = Field(gt=0)
+    ripeness: RipenessProfile | None = None
+    harvested_at: OffsetDateTime | None = None
+    declared_weight_kg: DeclaredWeightKg
+    crates_total: CratesTotal
     notes: str | None = Field(default=None, max_length=1000)
 
 
@@ -107,6 +115,8 @@ class LotRead(BaseModel):
     farm_name: str
     province: str
     harvest_date: date
+    ripeness: RipenessProfile | None = None
+    harvested_at: UtcDateTime | None = None
     declared_weight_kg: WeightKg
     available_weight_kg: WeightKg
     crates_total: int

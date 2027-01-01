@@ -2,8 +2,9 @@
 
 import math
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import cast
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +14,7 @@ from src.core.enums import Cultivar, GradingCardStatus, LotStatus
 from src.core.exceptions import BadRequestError, ConflictError, NotFoundError
 from src.models.lot import GradingCardRevision, Lot
 from src.repositories.lot_repository import GradingCardRepository, LotRepository
+from src.schemas.consolidation import RipenessProfile
 from src.schemas.lot import (
     GradingCardDraftCreate,
     GradingCardRead,
@@ -23,9 +25,29 @@ from src.schemas.lot import (
     LotRead,
 )
 from src.services.location_service import LocationService
+from src.utils import clock
 from src.utils.hashing import canonical_sha256
 from src.utils.identifiers import format_lot_code, generate_ulid, province_to_code
 from src.utils.pagination import PaginatedResponse, calculate_offset
+
+# Tolerated drift between a grower's device clock and the server.
+HARVESTED_AT_MAX_SKEW = timedelta(minutes=5)
+
+
+def check_harvested_at(harvested_at: datetime | None, harvest_date: date) -> None:
+    """Reject a cut time that is in the future or falls outside the harvest date (VN)."""
+    if harvested_at is None:
+        return
+    if harvested_at > clock.now() + HARVESTED_AT_MAX_SKEW:
+        raise BadRequestError(
+            "Giờ cắt không được ở tương lai.",
+            code="HARVESTED_AT_IN_FUTURE",
+        )
+    if clock.vn_date(harvested_at) != harvest_date:
+        raise BadRequestError(
+            "Giờ cắt phải cùng ngày với ngày thu hoạch (giờ Việt Nam).",
+            code="HARVESTED_AT_DATE_MISMATCH",
+        )
 
 
 def compute_low_sample_power(
@@ -78,6 +100,8 @@ def to_lot_read(lot: Lot) -> LotRead:
         farm_name=lot.farm_name,
         province=lot.province,
         harvest_date=lot.harvest_date,
+        ripeness=cast(RipenessProfile | None, lot.ripeness),
+        harvested_at=lot.harvested_at,
         declared_weight_kg=lot.declared_weight_kg,
         available_weight_kg=lot.available_weight_kg,
         crates_total=lot.crates_total,
@@ -123,6 +147,9 @@ class LotService:
         if existing is not None:
             return existing, False
 
+        # Checked only for new lots, so replaying an accepted draft always succeeds.
+        check_harvested_at(payload.harvested_at, payload.harvest_date)
+
         resolved_province, _ = LocationService().resolve_names(
             province=payload.province,
             province_code=payload.province_code,
@@ -141,6 +168,8 @@ class LotService:
             farm_name=payload.farm_name.strip(),
             province=province_name,
             harvest_date=payload.harvest_date,
+            ripeness=payload.ripeness,
+            harvested_at=payload.harvested_at,
             declared_weight_kg=payload.declared_weight_kg,
             available_weight_kg=payload.declared_weight_kg,
             crates_total=payload.crates_total,

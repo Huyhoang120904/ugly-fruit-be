@@ -1,7 +1,7 @@
 """Tests for Lots lifecycle, RBAC, idempotent draft_id, grading revisions, and reservation."""
 
 import uuid
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
@@ -318,3 +318,130 @@ async def test_same_session_create_draft_and_sign(db_session: AsyncSession) -> N
     )
     assert signed.status == "signed"
     assert signed.card_sha256 is not None
+
+
+# 10:00 on 2030-03-15 in Vietnam.
+NOW = datetime(2030, 3, 15, 3, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def frozen_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.utils.clock.now", lambda: NOW)
+
+
+def _cut_payload(harvest_date: str, **extra: object) -> dict[str, object]:
+    return {**_sample_lot_payload(), "harvest_date": harvest_date, **extra}
+
+
+async def test_lot_ripeness_and_cut_time_round_trip(
+    client: AsyncClient, db_session: AsyncSession, frozen_now: None
+) -> None:
+    grower = await _auth_headers(client, db_session, UserRole.GROWER)
+    buyer = await _auth_headers(client, db_session, UserRole.FACTORY_BUYER)
+    payload = _cut_payload("2030-03-15", ripeness="firm", harvested_at="2030-03-15T06:30:00+07:00")
+    cut = datetime(2030, 3, 14, 23, 30, tzinfo=UTC)
+
+    created = await client.post("/api/v1/lots", json=payload, headers=grower)
+    assert created.status_code == 201, created.text
+    lot_id = created.json()["id"]
+    replay = await client.post("/api/v1/lots", json=payload, headers=grower)
+    assert replay.status_code == 200
+    listed = await client.get("/api/v1/lots", headers=grower)
+    detail = await client.get(f"/api/v1/lots/{lot_id}", headers=grower)
+    reserved = await client.post(
+        f"/api/v1/lots/{lot_id}/reserve", json={"weight_kg": 10}, headers=buyer
+    )
+
+    for body in (
+        created.json(),
+        replay.json(),
+        listed.json()["items"][0],
+        detail.json(),
+        reserved.json(),
+    ):
+        assert body["ripeness"] == "firm"
+        returned = datetime.fromisoformat(body["harvested_at"])
+        assert returned.tzinfo is not None
+        assert returned == cut
+
+
+async def test_lot_new_fields_are_optional(
+    client: AsyncClient, db_session: AsyncSession, frozen_now: None
+) -> None:
+    grower = await _auth_headers(client, db_session, UserRole.GROWER)
+
+    for payload in (
+        _cut_payload("2030-03-10"),
+        _cut_payload("2030-04-01", ripeness="soft_ripe"),
+        _cut_payload("2030-04-01", ripeness=None, harvested_at=None),
+    ):
+        res = await client.post("/api/v1/lots", json=payload, headers=grower)
+        assert res.status_code == 201, res.text
+        assert res.json()["harvested_at"] is None
+        assert res.json()["ripeness"] == payload.get("ripeness")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"ripeness": "green"},
+        {"harvested_at": "2030-03-15T06:30:00"},
+        {"harvested_at": "2030-03-15"},
+        {"harvested_at": "9999-12-31T23:00:00+00:00"},
+        {"harvested_at": "0001-01-01T00:00:00+07:00"},
+    ],
+)
+async def test_lot_new_field_shape_failures_are_422(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    frozen_now: None,
+    extra: dict[str, object],
+) -> None:
+    grower = await _auth_headers(client, db_session, UserRole.GROWER)
+
+    res = await client.post(
+        "/api/v1/lots", json=_cut_payload("2030-03-15", **extra), headers=grower
+    )
+
+    assert res.status_code == 422, res.text
+
+
+@pytest.mark.parametrize(
+    ("harvest_date", "harvested_at", "code"),
+    [
+        # 00:30 on the 15th in Vietnam is still the 14th in UTC.
+        ("2030-03-15", "2030-03-14T17:30:00Z", None),
+        ("2030-03-14", "2030-03-14T17:30:00Z", "HARVESTED_AT_DATE_MISMATCH"),
+        ("2030-03-14", "2030-03-14T23:59:59+07:00", None),
+        ("2030-03-15", "2030-03-14T23:59:59+07:00", "HARVESTED_AT_DATE_MISMATCH"),
+        # The sender's offset does not decide the local date.
+        ("2030-03-15", "2030-03-14T12:30:00-05:00", None),
+        # Five minutes of clock drift are allowed, no more.
+        ("2030-03-15", "2030-03-15T10:05:00+07:00", None),
+        ("2030-03-15", "2030-03-15T10:05:01+07:00", "HARVESTED_AT_IN_FUTURE"),
+        ("2030-03-16", "2030-03-16T06:00:00+07:00", "HARVESTED_AT_IN_FUTURE"),
+    ],
+)
+async def test_lot_cut_time_rules(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    frozen_now: None,
+    harvest_date: str,
+    harvested_at: str,
+    code: str | None,
+) -> None:
+    grower = await _auth_headers(client, db_session, UserRole.GROWER)
+
+    res = await client.post(
+        "/api/v1/lots",
+        json=_cut_payload(harvest_date, harvested_at=harvested_at),
+        headers=grower,
+    )
+
+    if code is None:
+        assert res.status_code == 201, res.text
+        returned = datetime.fromisoformat(res.json()["harvested_at"])
+        assert returned == datetime.fromisoformat(harvested_at)
+    else:
+        assert res.status_code == 400, res.text
+        assert res.json()["code"] == code

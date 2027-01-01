@@ -67,6 +67,8 @@ class Lot(TimestampMixin, Base):
     farm_name: Mapped[str] = mapped_column(String(160), nullable=False)
     province: Mapped[str] = mapped_column(String(80), index=True, nullable=False)
     harvest_date: Mapped[date] = mapped_column(Date, nullable=False)
+    ripeness: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    harvested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     declared_weight_kg: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     available_weight_kg: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     crates_total: Mapped[int] = mapped_column(Integer, nullable=False)
