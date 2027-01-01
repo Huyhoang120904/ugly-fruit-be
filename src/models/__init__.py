@@ -1,6 +1,7 @@
 """SQLAlchemy ORM model registry."""
 
 from src.core.database import Base
+from src.models.demand import FactoryDemand
 from src.models.identity import (
     CollectionPoint,
     Factory,
@@ -15,6 +16,7 @@ __all__ = [
     "Base",
     "CollectionPoint",
     "Factory",
+    "FactoryDemand",
     "GradingCardRevision",
     "Lot",
     "Organization",
