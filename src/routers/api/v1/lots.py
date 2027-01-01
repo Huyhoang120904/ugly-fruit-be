@@ -153,12 +153,12 @@ async def post_sign_grading_card(
     revision: int,
     payload: GradingCardSignRequest,
     db: DbSession,
-    _current_user: Annotated[
+    current_user: Annotated[
         User,
         Depends(require_roles(UserRole.FACTORY_KCS, UserRole.ADMIN)),
     ],
 ) -> GradingCardRead:
     """Sign a draft grading card with canonical SHA-256 hash and mark prior signed superseded."""
     service = LotService(db)
-    card = await service.sign_grading_card(lot_id, revision, payload)
+    card = await service.sign_grading_card(lot_id, revision, payload, signer=current_user)
     return GradingCardRead.model_validate(card)

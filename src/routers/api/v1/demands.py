@@ -20,6 +20,11 @@ DemandWriter = Annotated[
     User,
     Depends(require_roles(UserRole.FACTORY_BUYER, UserRole.ADMIN)),
 ]
+# KCS pick a factory for a grading card from the same list, without any right to post demands.
+FactoryOptionReader = Annotated[
+    User,
+    Depends(require_roles(UserRole.FACTORY_BUYER, UserRole.FACTORY_KCS, UserRole.ADMIN)),
+]
 
 
 @router.get("", response_model=PaginatedResponse[DemandRead])
@@ -55,9 +60,9 @@ async def post_demand(
 @router.get("/factory-options", response_model=list[DemandFactoryOption])
 async def get_demand_factory_options(
     db: DbSession,
-    current_user: DemandWriter,
+    current_user: FactoryOptionReader,
 ) -> list[DemandFactoryOption]:
-    """List the factories the caller may post demands for."""
+    """List the caller's active factories: to post demands for, or to sign cards for."""
     return await DemandService(db).list_factory_options(current_user)
 
 

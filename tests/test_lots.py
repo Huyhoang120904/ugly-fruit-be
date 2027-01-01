@@ -8,7 +8,8 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.enums import Cultivar, UserRole
+from src.core.enums import Cultivar, OrgStatus, OrgType, UserRole
+from src.models.identity import Factory, Organization
 from src.models.lot import Lot
 from src.schemas.lot import GradingCardDraftCreate, GradingCardSignRequest, LotCreate
 from src.services.auth_service import AuthService
@@ -28,17 +29,47 @@ def _sample_lot_payload(draft_id: uuid.UUID | None = None) -> dict[str, object]:
     }
 
 
+async def _kcs_factory(db_session: AsyncSession) -> tuple[uuid.UUID, uuid.UUID]:
+    """KCS sign for a factory, so a KCS account needs one to draft a card."""
+    org = Organization(
+        org_code=f"ORG-{uuid.uuid4().hex[:10].upper()}",
+        name="Nhà máy thử nghiệm",
+        org_type=OrgType.FACTORY.value,
+        province="Đồng Nai",
+        status=OrgStatus.ACTIVE.value,
+    )
+    db_session.add(org)
+    await db_session.flush()
+    factory = Factory(
+        organization_id=org.id,
+        factory_code=f"FAC-{uuid.uuid4().hex[:8].upper()}",
+        name="Xưởng thử nghiệm",
+        province="Đồng Nai",
+        geo_lat=Decimal("10.930000"),
+        geo_lng=Decimal("107.240000"),
+    )
+    db_session.add(factory)
+    await db_session.commit()
+    return org.id, factory.id
+
+
 async def _auth_headers(
     client: AsyncClient, db_session: AsyncSession, role: UserRole
 ) -> dict[str, str]:
     email = f"{role.value}-{uuid.uuid4().hex[:8]}@uglyfruit.vn"
     password = "StrongPassword123!"
     auth_service = AuthService(db_session)
+    org_id: uuid.UUID | None = None
+    factory_id: uuid.UUID | None = None
+    if role == UserRole.FACTORY_KCS:
+        org_id, factory_id = await _kcs_factory(db_session)
     await auth_service.create_user(
         email=email,
         password=password,
         full_name=f"Test {role.value}",
         role=role,
+        organization_id=org_id,
+        scoped_factory_id=factory_id,
         mark_onboarded=True,
     )
     login = await client.post(

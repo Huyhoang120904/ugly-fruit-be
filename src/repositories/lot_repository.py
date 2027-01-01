@@ -9,6 +9,9 @@ from src.core.enums import Cultivar, LotStatus
 from src.models.lot import GradingCardRevision, Lot
 from src.repositories.base import BaseRepository
 
+# Every card handed out carries its factory's name.
+_WITH_CARDS = selectinload(Lot.grading_cards).selectinload(GradingCardRevision.factory)
+
 
 class LotRepository(BaseRepository[Lot]):
     """Data access operations for mango intake lots."""
@@ -20,7 +23,7 @@ class LotRepository(BaseRepository[Lot]):
         stmt = (
             select(Lot)
             .where(Lot.draft_id == draft_id)
-            .options(selectinload(Lot.grading_cards))
+            .options(_WITH_CARDS)
             .execution_options(populate_existing=True)
         )
         result = await self.db.execute(stmt)
@@ -31,7 +34,7 @@ class LotRepository(BaseRepository[Lot]):
         stmt = (
             select(Lot)
             .where(Lot.id == lot_id)
-            .options(selectinload(Lot.grading_cards))
+            .options(_WITH_CARDS)
             .execution_options(populate_existing=True)
         )
         result = await self.db.execute(stmt)
@@ -42,7 +45,7 @@ class LotRepository(BaseRepository[Lot]):
         stmt = (
             select(Lot)
             .where(Lot.id == lot_id)
-            .options(selectinload(Lot.grading_cards))
+            .options(_WITH_CARDS)
             .with_for_update()
             .execution_options(populate_existing=True)
         )
@@ -103,7 +106,7 @@ class LotRepository(BaseRepository[Lot]):
         items_stmt = (
             select(Lot)
             .where(*filters)
-            .options(selectinload(Lot.grading_cards))
+            .options(_WITH_CARDS)
             .order_by(Lot.created_at.desc(), Lot.id.desc())
             .offset(offset)
             .limit(limit)
@@ -116,6 +119,17 @@ class GradingCardRepository(BaseRepository[GradingCardRevision]):
     """Data access operations for append-only grading card revisions."""
 
     model = GradingCardRevision
+
+    async def get_with_factory(self, card_id: uuid.UUID) -> GradingCardRevision | None:
+        """Fetch one card, fresh, with its factory."""
+        stmt = (
+            select(GradingCardRevision)
+            .where(GradingCardRevision.id == card_id)
+            .options(selectinload(GradingCardRevision.factory))
+            .execution_options(populate_existing=True)
+        )
+        result = await self.db.execute(stmt)
+        return result.scalar_one_or_none()
 
     async def get_max_revision(self, lot_id: uuid.UUID) -> int:
         """Return the highest revision number for a lot, or 0 if none exist."""

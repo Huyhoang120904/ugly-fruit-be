@@ -20,12 +20,10 @@ from src.models.demand import FactoryDemand
 from src.models.identity import Factory
 from src.models.user import User
 from src.repositories.demand_repository import FactoryDemandRepository
-from src.repositories.identity_repository import (
-    FactoryRepository,
-    OrganizationMemberRepository,
-)
+from src.repositories.identity_repository import FactoryRepository
 from src.schemas.consolidation import RipenessProfile
 from src.schemas.demand import DemandCreate, DemandFactoryOption, DemandRead, DemandUpdate
+from src.services.factory_scope import member_factory_ids
 from src.utils import clock
 from src.utils.identifiers import format_demand_code, generate_ulid
 from src.utils.pagination import PaginatedResponse, calculate_offset
@@ -137,25 +135,9 @@ class DemandService:
     """Application service for factory demands."""
 
     def __init__(self, db: AsyncSession) -> None:
+        self.db = db
         self.demand_repo = FactoryDemandRepository(db)
         self.factory_repo = FactoryRepository(db)
-        self.member_repo = OrganizationMemberRepository(db)
-
-    async def _member_factory_ids(self, user: User) -> list[uuid.UUID]:
-        """Factories a buyer or KCS user may act for. Never empty."""
-        member = await self.member_repo.get_primary_for_user(user.id)
-        factory_ids: list[uuid.UUID] = []
-        if member is not None:
-            if member.scoped_factory_id is not None:
-                factory_ids = [member.scoped_factory_id]
-            else:
-                factory_ids = await self.factory_repo.list_ids_by_org(member.organization_id)
-        if not factory_ids:
-            raise ForbiddenError(
-                "Tài khoản chưa được gắn với xưởng nào.",
-                code="FACTORY_SCOPE_MISSING",
-            )
-        return factory_ids
 
     async def _read_scope(self, user: User) -> tuple[list[uuid.UUID] | None, datetime | None]:
         """Return (factory_ids, open_to_growers_at) for the user's role."""
@@ -163,7 +145,7 @@ class DemandService:
             return None, None
         if user.role == UserRole.GROWER.value:
             return None, clock.now()
-        return await self._member_factory_ids(user), None
+        return await member_factory_ids(self.db, user), None
 
     async def _find(
         self, demand_id: uuid.UUID, user: User, *, for_update: bool = False
@@ -208,7 +190,7 @@ class DemandService:
     async def _postable_factories(self, user: User) -> list[Factory]:
         is_admin = user.role == UserRole.ADMIN.value
         factories = await self.factory_repo.list_active(
-            None if is_admin else await self._member_factory_ids(user)
+            None if is_admin else await member_factory_ids(self.db, user)
         )
         if not factories and not is_admin:
             raise ForbiddenError(
@@ -218,7 +200,7 @@ class DemandService:
         return factories
 
     async def list_factory_options(self, user: User) -> list[DemandFactoryOption]:
-        """Return the active factories the user may post demands for."""
+        """Return the active factories in the user's scope (all of them for an admin)."""
         return [
             DemandFactoryOption.model_validate(item)
             for item in await self._postable_factories(user)

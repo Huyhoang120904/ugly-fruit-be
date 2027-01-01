@@ -775,3 +775,28 @@ async def test_demand_reports_expiry(client: AsyncClient, world: World, clock: C
     assert (await client.get(url, headers=world.buyer)).json()["is_expired"] is True
     closed = await client.post(f"{url}/close", headers=world.buyer)
     assert closed.json()["is_expired"] is False
+
+
+async def test_kcs_reads_factory_options_but_cannot_post(
+    client: AsyncClient, db_session: AsyncSession, world: World
+) -> None:
+    second_factory = await _factory(db_session, world.org_id)
+    other_org = await _org(db_session)
+    await _factory(db_session, other_org)
+    scoped = await _login(
+        client, db_session, UserRole.FACTORY_KCS, org_id=world.org_id, factory_id=world.factory_id
+    )
+    org_wide = await _login(client, db_session, UserRole.FACTORY_KCS, org_id=world.org_id)
+    url = f"{DEMANDS}/factory-options"
+
+    mine = await client.get(url, headers=scoped)
+    assert mine.status_code == 200, mine.text
+    assert mine.json() == (await client.get(url, headers=world.buyer)).json()
+    assert [item["id"] for item in mine.json()] == [str(world.factory_id)]
+    both = await client.get(url, headers=org_wide)
+    assert {item["id"] for item in both.json()} == {str(world.factory_id), str(second_factory)}
+
+    refused = await client.get(url, headers=world.grower)
+    assert (refused.status_code, refused.json()["code"]) == (403, "INSUFFICIENT_ROLE")
+    posted = await client.post(DEMANDS, json=_payload(), headers=scoped)
+    assert (posted.status_code, posted.json()["code"]) == (403, "INSUFFICIENT_ROLE")
