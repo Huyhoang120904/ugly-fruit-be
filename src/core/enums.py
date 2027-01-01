@@ -77,6 +77,14 @@ class Cultivar(StrEnum):
     XOAI_DAI_LOAN = "xoai_dai_loan"
 
 
+class DemandStatus(StrEnum):
+    """Lifecycle of a factory demand."""
+
+    OPEN = "open"
+    CLOSED = "closed"
+    CANCELLED = "cancelled"
+
+
 class LotStatus(StrEnum):
     """Operational lifecycle statuses for an intake lot."""
 
@@ -87,6 +95,7 @@ class LotStatus(StrEnum):
     PARTIALLY_ALLOCATED = "partially_allocated"
     FULLY_ALLOCATED = "fully_allocated"
     CLOSED = "closed"
+    CANCELLED = "cancelled"
 
 
 class GradingCardStatus(StrEnum):

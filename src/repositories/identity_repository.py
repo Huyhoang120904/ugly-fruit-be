@@ -57,6 +57,19 @@ class FactoryRepository(BaseRepository[Factory]):
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none()
 
+    async def list_ids_by_org(self, organization_id: uuid.UUID) -> list[uuid.UUID]:
+        stmt = select(Factory.id).where(Factory.organization_id == organization_id)
+        result = await self.db.execute(stmt)
+        return list(result.scalars().all())
+
+    async def list_active(self, factory_ids: list[uuid.UUID] | None = None) -> list[Factory]:
+        """Active factories by name, limited to `factory_ids` unless it is None."""
+        stmt = select(Factory).where(Factory.is_active.is_(True))
+        if factory_ids is not None:
+            stmt = stmt.where(Factory.id.in_(factory_ids))
+        result = await self.db.execute(stmt.order_by(Factory.name.asc(), Factory.id.asc()))
+        return list(result.scalars().all())
+
     async def get_first_by_org(self, organization_id: uuid.UUID) -> Factory | None:
         stmt = (
             select(Factory)

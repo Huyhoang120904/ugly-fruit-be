@@ -5,23 +5,28 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator
 
-from src.core.enums import Cultivar, GradingCardStatus, LotStatus, SpecEvaluationStatus
+from src.core.enums import Cultivar, GradingCardStatus, LotStatus, SpecEvaluationStatus, UserRole
+from src.schemas.common import OffsetDateTime, UtcDateTime
+from src.schemas.consolidation import RipenessProfile
 
 WeightKg = Annotated[
     Decimal,
     PlainSerializer(lambda v: float(v), return_type=float, when_used="json"),
 ]
 
+DeclaredWeightKg = Annotated[Decimal, Field(gt=0, le=50_000, decimal_places=2)]
+CratesTotal = Annotated[int, Field(gt=0, le=5_000)]
+
 
 class PhysicalMeasurement(BaseModel):
-    """Instrument-recorded or QA-verified physical quality measurement."""
+    """Instrument-recorded, QA-verified or grower-declared physical quality measurement."""
 
     metric: str = Field(min_length=1, max_length=64)
     value: float
     unit: str = Field(min_length=1, max_length=24)
-    source_type: Literal["ai_vision", "instrument", "qa"] = "instrument"
+    source_type: Literal["ai_vision", "instrument", "qa", "grower"] = "instrument"
     device_id: str | None = Field(default=None, max_length=80)
     sample_count: int | None = Field(default=None, ge=1)
 
@@ -58,6 +63,7 @@ class GradingCardSummary(BaseModel):
     id: uuid.UUID
     revision: int
     status: GradingCardStatus
+    drafted_by_role: UserRole | None = None
     crates_sampled: int
     fruits_inspected: int
     low_sample_power: bool
@@ -86,9 +92,43 @@ class LotCreate(BaseModel):
     province: str = Field(min_length=2, max_length=80)
     province_code: str | None = Field(default=None, max_length=16)
     harvest_date: date
-    declared_weight_kg: Decimal = Field(gt=0, decimal_places=2)
-    crates_total: int = Field(gt=0)
+    ripeness: RipenessProfile | None = None
+    harvested_at: OffsetDateTime | None = None
+    declared_weight_kg: DeclaredWeightKg
+    crates_total: CratesTotal
     notes: str | None = Field(default=None, max_length=1000)
+
+
+class LotUpdate(BaseModel):
+    """Partial update. Omitted fields are kept; null clears only `harvested_at` and `notes`."""
+
+    cultivar: Cultivar | None = None
+    farm_name: str | None = Field(default=None, min_length=2, max_length=160)
+    province: str | None = Field(default=None, min_length=2, max_length=80)
+    province_code: str | None = Field(default=None, max_length=16)
+    harvest_date: date | None = None
+    ripeness: RipenessProfile | None = None
+    harvested_at: OffsetDateTime | None = None
+    declared_weight_kg: DeclaredWeightKg | None = None
+    crates_total: CratesTotal | None = None
+    notes: str | None = Field(default=None, max_length=1000)
+
+    # Field validators skip defaults, so this only fires for a null the client actually sent.
+    @field_validator(
+        "cultivar",
+        "farm_name",
+        "province",
+        "harvest_date",
+        "ripeness",
+        "declared_weight_kg",
+        "crates_total",
+        mode="before",
+    )
+    @classmethod
+    def _reject_null(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("This field is required and cannot be null.")
+        return value
 
 
 class LotRead(BaseModel):
@@ -107,6 +147,8 @@ class LotRead(BaseModel):
     farm_name: str
     province: str
     harvest_date: date
+    ripeness: RipenessProfile | None = None
+    harvested_at: UtcDateTime | None = None
     declared_weight_kg: WeightKg
     available_weight_kg: WeightKg
     crates_total: int

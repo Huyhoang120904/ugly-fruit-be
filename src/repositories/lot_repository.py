@@ -63,6 +63,7 @@ class LotRepository(BaseRepository[Lot]):
         search: str | None = None,
         organization_id: uuid.UUID | None = None,
         created_by_user_id: uuid.UUID | None = None,
+        include_cancelled: bool = True,
         offset: int = 0,
         limit: int = 20,
     ) -> tuple[list[Lot], int]:
@@ -70,6 +71,8 @@ class LotRepository(BaseRepository[Lot]):
         filters = []
         if status is not None:
             filters.append(Lot.status == status.value)
+        if not include_cancelled:
+            filters.append(Lot.status != LotStatus.CANCELLED.value)
         if cultivar is not None:
             filters.append(Lot.cultivar == cultivar.value)
         if organization_id is not None and created_by_user_id is not None:

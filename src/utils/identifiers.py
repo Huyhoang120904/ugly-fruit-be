@@ -1,4 +1,4 @@
-"""Public ULID and human-readable lot code identifier helpers."""
+"""Public ULID and human-readable lot and demand code identifier helpers."""
 
 import unicodedata
 from datetime import date
@@ -46,3 +46,8 @@ def province_to_code(province: str) -> str:
 def format_lot_code(province: str, harvest_date: date, sequence: int) -> str:
     """Format a human-readable lot code such as LOT-DN-20261226-001."""
     return f"LOT-{province_to_code(province)}-{harvest_date.strftime('%Y%m%d')}-{sequence:03d}"
+
+
+def format_demand_code(province: str, receiving_date: date, sequence: int) -> str:
+    """Format a human-readable factory demand code such as DM-DN-20261226-001."""
+    return f"DM-{province_to_code(province)}-{receiving_date.strftime('%Y%m%d')}-{sequence:03d}"

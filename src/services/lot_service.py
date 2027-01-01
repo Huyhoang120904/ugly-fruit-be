@@ -2,17 +2,25 @@
 
 import math
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import cast
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import utc_now
-from src.core.enums import Cultivar, GradingCardStatus, LotStatus
-from src.core.exceptions import BadRequestError, ConflictError, NotFoundError
+from src.core.enums import Cultivar, GradingCardStatus, LotStatus, UserRole
+from src.core.exceptions import (
+    BadRequestError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+)
 from src.models.lot import GradingCardRevision, Lot
+from src.models.user import User
 from src.repositories.lot_repository import GradingCardRepository, LotRepository
+from src.schemas.consolidation import RipenessProfile
 from src.schemas.lot import (
     GradingCardDraftCreate,
     GradingCardRead,
@@ -21,11 +29,76 @@ from src.schemas.lot import (
     LotCreate,
     LotDetailRead,
     LotRead,
+    LotUpdate,
 )
 from src.services.location_service import LocationService
+from src.utils import clock
 from src.utils.hashing import canonical_sha256
 from src.utils.identifiers import format_lot_code, generate_ulid, province_to_code
 from src.utils.pagination import PaginatedResponse, calculate_offset
+
+# Tolerated drift between a grower's device clock and the server.
+HARVESTED_AT_MAX_SKEW = timedelta(minutes=5)
+
+PRE_ALLOCATION_STATUSES = frozenset(
+    {
+        LotStatus.DRAFT.value,
+        LotStatus.SYNCING.value,
+        LotStatus.AWAITING_QA.value,
+        LotStatus.GRADED.value,
+    }
+)
+ENDED_STATUSES = frozenset({LotStatus.CLOSED.value, LotStatus.CANCELLED.value})
+
+
+def can_grower_access_lot(user: User, lot: Lot) -> bool:
+    """A grower may act on lots they created or that belong to their organization."""
+    if lot.created_by_user_id is not None and lot.created_by_user_id == user.id:
+        return True
+    return user.primary_org_id is not None and lot.organization_id == user.primary_org_id
+
+
+def ensure_lot_access(user: User, lot: Lot) -> None:
+    """Block growers from another organization's lots. Other roles are gated by the router."""
+    if user.role == UserRole.GROWER.value and not can_grower_access_lot(user, lot):
+        raise ForbiddenError(
+            "Bạn không có quyền truy cập lô hàng thuộc HTX/nhà vườn khác.",
+            code="LOT_ACCESS_FORBIDDEN",
+        )
+
+
+def ensure_lot_active(lot: Lot) -> None:
+    """Block work on a lot that was withdrawn or closed."""
+    if lot.status in ENDED_STATUSES:
+        raise ConflictError("Lô này đã đóng hoặc đã huỷ.", code="LOT_NOT_ACTIVE")
+
+
+def ensure_lot_unallocated(lot: Lot) -> None:
+    """Block changes once any weight is held for a factory."""
+    if (
+        lot.status not in PRE_ALLOCATION_STATUSES
+        or lot.available_weight_kg != lot.declared_weight_kg
+    ):
+        raise ConflictError(
+            "Lô đã được nhà máy giữ chỗ nên không thể sửa hoặc huỷ.",
+            code="LOT_ALREADY_ALLOCATED",
+        )
+
+
+def check_harvested_at(harvested_at: datetime | None, harvest_date: date) -> None:
+    """Reject a cut time that is in the future or falls outside the harvest date (VN)."""
+    if harvested_at is None:
+        return
+    if harvested_at > clock.now() + HARVESTED_AT_MAX_SKEW:
+        raise BadRequestError(
+            "Giờ cắt không được ở tương lai.",
+            code="HARVESTED_AT_IN_FUTURE",
+        )
+    if clock.vn_date(harvested_at) != harvest_date:
+        raise BadRequestError(
+            "Giờ cắt phải cùng ngày với ngày thu hoạch (giờ Việt Nam).",
+            code="HARVESTED_AT_DATE_MISMATCH",
+        )
 
 
 def compute_low_sample_power(
@@ -65,7 +138,11 @@ def compute_card_sha256(
 
 def to_lot_read(lot: Lot) -> LotRead:
     """Map a Lot ORM instance (with preloaded grading_cards) into LotRead DTO."""
-    latest = GradingCardSummary.model_validate(lot.grading_cards[0]) if lot.grading_cards else None
+    # A superseded card describes an outdated lot; it stays in the history only.
+    current_card = next(
+        (c for c in lot.grading_cards if c.status != GradingCardStatus.SUPERSEDED.value), None
+    )
+    latest = GradingCardSummary.model_validate(current_card) if current_card else None
     return LotRead(
         id=lot.id,
         lot_code=lot.lot_code,
@@ -78,6 +155,8 @@ def to_lot_read(lot: Lot) -> LotRead:
         farm_name=lot.farm_name,
         province=lot.province,
         harvest_date=lot.harvest_date,
+        ripeness=cast(RipenessProfile | None, lot.ripeness),
+        harvested_at=lot.harvested_at,
         declared_weight_kg=lot.declared_weight_kg,
         available_weight_kg=lot.available_weight_kg,
         crates_total=lot.crates_total,
@@ -123,6 +202,9 @@ class LotService:
         if existing is not None:
             return existing, False
 
+        # Checked only for new lots, so replaying an accepted draft always succeeds.
+        check_harvested_at(payload.harvested_at, payload.harvest_date)
+
         resolved_province, _ = LocationService().resolve_names(
             province=payload.province,
             province_code=payload.province_code,
@@ -141,6 +223,8 @@ class LotService:
             farm_name=payload.farm_name.strip(),
             province=province_name,
             harvest_date=payload.harvest_date,
+            ripeness=payload.ripeness,
+            harvested_at=payload.harvested_at,
             declared_weight_kg=payload.declared_weight_kg,
             available_weight_kg=payload.declared_weight_kg,
             crates_total=payload.crates_total,
@@ -171,6 +255,7 @@ class LotService:
         search: str | None = None,
         organization_id: uuid.UUID | None = None,
         created_by_user_id: uuid.UUID | None = None,
+        include_cancelled: bool = True,
         page: int = 1,
         page_size: int = 20,
     ) -> PaginatedResponse[LotRead]:
@@ -182,6 +267,7 @@ class LotService:
             search=search,
             organization_id=organization_id,
             created_by_user_id=created_by_user_id,
+            include_cancelled=include_cancelled,
             offset=offset,
             limit=page_size,
         )
@@ -199,13 +285,103 @@ class LotService:
             raise NotFoundError(f"Lot '{lot_id}' not found.", code="LOT_NOT_FOUND")
         return lot
 
+    async def _lock_lot(self, lot_id: uuid.UUID) -> Lot:
+        lot = await self.lot_repo.get_for_update(lot_id)
+        if lot is None:
+            raise NotFoundError(f"Lot '{lot_id}' not found.", code="LOT_NOT_FOUND")
+        return lot
+
+    async def update_lot(self, lot_id: uuid.UUID, payload: LotUpdate, user: User) -> Lot:
+        """Edit an unallocated lot. Anything but notes voids earlier cards and needs new QA."""
+        lot = await self._lock_lot(lot_id)
+        ensure_lot_access(user, lot)
+        ensure_lot_active(lot)
+        ensure_lot_unallocated(lot)
+
+        values = payload.model_dump(exclude_unset=True)
+        province_code = values.pop("province_code", None)
+        if "province" in values:
+            resolved, _ = LocationService().resolve_names(
+                province=values["province"], province_code=province_code
+            )
+            values["province"] = (resolved or values["province"]).strip()
+        if "cultivar" in values:
+            values["cultivar"] = values["cultivar"].value
+        if "farm_name" in values:
+            values["farm_name"] = values["farm_name"].strip()
+        if values.get("notes") is not None:
+            values["notes"] = values["notes"].strip() or None
+
+        def differs(name: str, value: object) -> bool:
+            current = getattr(lot, name)
+            if name == "harvested_at" and current is not None and value is not None:
+                return clock.as_utc(cast(datetime, value)) != clock.as_utc(current)
+            return bool(current != value)
+
+        changes = {name: value for name, value in values.items() if differs(name, value)}
+        if "harvest_date" in changes or "harvested_at" in changes:
+            cut_at = changes.get("harvested_at", lot.harvested_at)
+            check_harvested_at(
+                clock.as_utc(cut_at) if cut_at is not None else None,
+                changes.get("harvest_date", lot.harvest_date),
+            )
+
+        for name, value in changes.items():
+            setattr(lot, name, value)
+        if "declared_weight_kg" in changes:
+            lot.available_weight_kg = changes["declared_weight_kg"]
+        if changes.keys() - {"notes"}:
+            # Approval covers the exact data KCS saw, so changed data must be reviewed again.
+            for card in lot.grading_cards:
+                card.status = GradingCardStatus.SUPERSEDED.value
+            lot.status = LotStatus.AWAITING_QA.value
+        await self.lot_repo.commit()
+        return await self.get_lot_detail(lot_id)
+
+    async def cancel_lot(self, lot_id: uuid.UUID, user: User) -> Lot:
+        """Withdraw a lot that no factory holds. The record and its cards are kept."""
+        lot = await self._lock_lot(lot_id)
+        ensure_lot_access(user, lot)
+        ensure_lot_active(lot)
+        ensure_lot_unallocated(lot)
+        lot.status = LotStatus.CANCELLED.value
+        await self.lot_repo.commit()
+        return await self.get_lot_detail(lot_id)
+
     async def create_grading_card_draft(
         self,
         lot_id: uuid.UUID,
         payload: GradingCardDraftCreate,
+        *,
+        author: User | None = None,
     ) -> GradingCardRevision:
-        """Create the next sequential grading card draft revision for a lot."""
-        lot = await self.get_lot_detail(lot_id)
+        """Create the next grading card draft. Growers may draft but never judge suitability."""
+        lot = await self._lock_lot(lot_id)
+        if author is not None:
+            ensure_lot_access(author, lot)
+        ensure_lot_active(lot)
+        if author is not None and author.role == UserRole.GROWER.value:
+            if payload.factory_spec_evaluation:
+                raise ForbiddenError(
+                    "Điểm gom chỉ lập phiếu nháp, KCS mới được kết luận đạt hay không đạt.",
+                    code="GROWER_CANNOT_EVALUATE",
+                )
+            if lot.status != LotStatus.AWAITING_QA.value:
+                raise ConflictError(
+                    "Lô đã được kiểm định nên không thể lập thêm phiếu nháp.",
+                    code="LOT_NOT_AWAITING_QA",
+                )
+        if payload.crates_sampled > lot.crates_total:
+            raise BadRequestError(
+                "Số sọt lấy mẫu không được nhiều hơn tổng số sọt của lô.",
+                code="CRATES_SAMPLED_EXCEEDS_TOTAL",
+            )
+        visual = payload.visual_assessment
+        measurements = [m.model_dump(mode="json") for m in payload.physical_measurements]
+        if author is not None and author.role == UserRole.GROWER.value:
+            # The server labels the source, so a grower's figures never read as KCS or instrument.
+            visual = {**visual, "source_type": "grower"}
+            measurements = [{**m, "source_type": "grower"} for m in measurements]
         current_max = await self.card_repo.get_max_revision(lot.id)
         next_revision = current_max + 1
 
@@ -218,14 +394,14 @@ class LotService:
         card = GradingCardRevision(
             lot_id=lot.id,
             revision=next_revision,
+            created_by_user_id=author.id if author is not None else None,
+            drafted_by_role=author.role if author is not None else None,
             status=GradingCardStatus.DRAFT.value,
             crates_sampled=payload.crates_sampled,
             fruits_inspected=payload.fruits_inspected,
             low_sample_power=low_power,
-            visual_assessment=payload.visual_assessment,
-            physical_measurements=[
-                item.model_dump(mode="json") for item in payload.physical_measurements
-            ],
+            visual_assessment=visual,
+            physical_measurements=measurements,
             factory_spec_evaluation=[
                 item.model_dump(mode="json") for item in payload.factory_spec_evaluation
             ],
@@ -242,9 +418,8 @@ class LotService:
         payload: GradingCardSignRequest,
     ) -> GradingCardRevision:
         """Sign a draft grading card with SHA-256 and supersede prior signed revisions."""
-        lot = await self.lot_repo.get_for_update(lot_id)
-        if lot is None:
-            raise NotFoundError(f"Lot '{lot_id}' not found.", code="LOT_NOT_FOUND")
+        lot = await self._lock_lot(lot_id)
+        ensure_lot_active(lot)
 
         target = next((card for card in lot.grading_cards if card.revision == revision), None)
         if target is None:
@@ -257,6 +432,12 @@ class LotService:
             raise ConflictError(
                 f"Grading card revision {revision} is already '{target.status}' and immutable.",
                 code="GRADING_CARD_ALREADY_SIGNED",
+            )
+
+        if target.drafted_by_role == UserRole.GROWER.value:
+            raise ConflictError(
+                "Phiếu nháp do điểm gom lập chỉ để tham khảo. KCS cần lập phiếu riêng rồi ký.",
+                code="GROWER_DRAFT_NOT_SIGNABLE",
             )
 
         signed_at = utc_now()
@@ -279,7 +460,9 @@ class LotService:
         target.reviewer_name = reviewer_name
         target.signed_at = signed_at
         target.card_sha256 = digest
-        lot.status = LotStatus.GRADED.value
+        # Re-signing must not hide that part of the lot is already held.
+        if lot.status in PRE_ALLOCATION_STATUSES:
+            lot.status = LotStatus.GRADED.value
 
         await self.lot_repo.commit()
         await self.card_repo.refresh(target)
@@ -290,9 +473,8 @@ class LotService:
         if kg <= 0:
             raise BadRequestError("Reservation weight must be positive.", code="INVALID_WEIGHT")
 
-        lot = await self.lot_repo.get_for_update(lot_id)
-        if lot is None:
-            raise NotFoundError(f"Lot '{lot_id}' not found.", code="LOT_NOT_FOUND")
+        lot = await self._lock_lot(lot_id)
+        ensure_lot_active(lot)
 
         if lot.available_weight_kg < kg:
             raise ConflictError(
