@@ -95,6 +95,7 @@ class LotStatus(StrEnum):
     PARTIALLY_ALLOCATED = "partially_allocated"
     FULLY_ALLOCATED = "fully_allocated"
     CLOSED = "closed"
+    CANCELLED = "cancelled"
 
 
 class GradingCardStatus(StrEnum):

@@ -445,3 +445,158 @@ async def test_lot_cut_time_rules(
     else:
         assert res.status_code == 400, res.text
         assert res.json()["code"] == code
+
+
+DRAFT_CARD: dict[str, object] = {
+    "crates_sampled": 5,
+    "fruits_inspected": 50,
+    "visual_assessment": {"defect_rate_pct": 8},
+}
+
+
+async def _lot(client: AsyncClient, headers: dict[str, str], **extra: object) -> str:
+    res = await client.post(
+        "/api/v1/lots", json=_cut_payload("2030-03-15", **extra), headers=headers
+    )
+    assert res.status_code == 201, res.text
+    return f"/api/v1/lots/{res.json()['id']}"
+
+
+async def _sign(client: AsyncClient, url: str, kcs: dict[str, str], revision: int = 1) -> int:
+    res = await client.post(
+        f"{url}/grading-cards/{revision}/sign", json={"reviewer_name": "KCS Lan"}, headers=kcs
+    )
+    return res.status_code
+
+
+async def test_patch_lot_updates_fields_and_available_weight(
+    client: AsyncClient, db_session: AsyncSession, frozen_now: None
+) -> None:
+    grower = await _auth_headers(client, db_session, UserRole.GROWER)
+    url = await _lot(client, grower, ripeness="firm")
+
+    res = await client.patch(
+        url,
+        json={
+            "declared_weight_kg": 900,
+            "crates_total": 45,
+            "ripeness": "soft_ripe",
+            "harvested_at": "2030-03-15T06:30:00+07:00",
+            "notes": None,
+        },
+        headers=grower,
+    )
+
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert (body["declared_weight_kg"], body["available_weight_kg"]) == (900, 900)
+    assert (body["crates_total"], body["ripeness"], body["notes"]) == (45, "soft_ripe", None)
+    assert body["farm_name"] == "HTX Xoài Sạch Xuân Lộc"
+
+
+async def test_patch_lot_validates_merged_cut_time_and_shape(
+    client: AsyncClient, db_session: AsyncSession, frozen_now: None
+) -> None:
+    grower = await _auth_headers(client, db_session, UserRole.GROWER)
+    url = await _lot(client, grower, harvested_at="2030-03-15T06:30:00+07:00")
+
+    moved = await client.patch(url, json={"harvest_date": "2030-03-20"}, headers=grower)
+    assert (moved.status_code, moved.json()["code"]) == (400, "HARVESTED_AT_DATE_MISMATCH")
+    for bad in ({"cultivar": None}, {"declared_weight_kg": 0}, {"crates_total": 5001}):
+        assert (await client.patch(url, json=bad, headers=grower)).status_code == 422
+    postponed = await client.patch(
+        url, json={"harvest_date": "2030-03-20", "harvested_at": None}, headers=grower
+    )
+    assert postponed.status_code == 200, postponed.text
+    assert postponed.json()["harvested_at"] is None
+
+
+async def test_editing_approved_lot_requires_new_review(
+    client: AsyncClient, db_session: AsyncSession, frozen_now: None
+) -> None:
+    grower = await _auth_headers(client, db_session, UserRole.GROWER)
+    kcs = await _auth_headers(client, db_session, UserRole.FACTORY_KCS)
+    url = await _lot(client, grower, harvested_at="2030-03-15T06:30:00+07:00")
+    for _ in range(2):
+        assert (
+            await client.post(f"{url}/grading-cards", json=DRAFT_CARD, headers=kcs)
+        ).status_code == 201
+    assert await _sign(client, url, kcs) == 200
+
+    # Notes, or resending the same values, do not void the approval.
+    same = await client.patch(
+        url,
+        json={
+            "notes": "Gọi trước khi tới",
+            "declared_weight_kg": 850.5,
+            "harvested_at": "2030-03-14T23:30:00Z",
+        },
+        headers=grower,
+    )
+    assert same.json()["status"] == "graded", same.text
+
+    changed = await client.patch(url, json={"declared_weight_kg": 700}, headers=grower)
+    body = changed.json()
+    assert (body["status"], body["latest_grading_card"]) == ("awaiting_qa", None)
+    assert [card["status"] for card in body["grading_cards"]] == ["superseded", "superseded"]
+    # The unsigned draft described the old lot, so it can no longer approve it.
+    assert await _sign(client, url, kcs, revision=2) == 409
+
+
+async def test_cancel_lot_blocks_further_work_and_hides_it_from_buyers(
+    client: AsyncClient, db_session: AsyncSession, frozen_now: None
+) -> None:
+    grower = await _auth_headers(client, db_session, UserRole.GROWER)
+    kcs = await _auth_headers(client, db_session, UserRole.FACTORY_KCS)
+    buyer = await _auth_headers(client, db_session, UserRole.FACTORY_BUYER)
+    url = await _lot(client, grower)
+    await client.post(f"{url}/grading-cards", json=DRAFT_CARD, headers=kcs)
+
+    assert (await client.post(f"{url}/cancel", headers=buyer)).status_code == 403
+    cancelled = await client.post(f"{url}/cancel", headers=grower)
+    assert (cancelled.status_code, cancelled.json()["status"]) == (200, "cancelled")
+
+    for res in (
+        await client.post(f"{url}/cancel", headers=grower),
+        await client.patch(url, json={"crates_total": 10}, headers=grower),
+        await client.post(f"{url}/grading-cards", json=DRAFT_CARD, headers=kcs),
+        await client.post(f"{url}/reserve", json={"weight_kg": 10}, headers=buyer),
+    ):
+        assert (res.status_code, res.json()["code"]) == (409, "LOT_NOT_ACTIVE")
+    assert await _sign(client, url, kcs) == 409
+    assert (await client.get("/api/v1/lots", headers=buyer)).json()["total"] == 0
+    assert (await client.get("/api/v1/lots", headers=grower)).json()["total"] == 1
+
+
+async def test_reserved_lot_cannot_be_changed_and_stays_reserved_when_signed(
+    client: AsyncClient, db_session: AsyncSession, frozen_now: None
+) -> None:
+    grower = await _auth_headers(client, db_session, UserRole.GROWER)
+    kcs = await _auth_headers(client, db_session, UserRole.FACTORY_KCS)
+    buyer = await _auth_headers(client, db_session, UserRole.FACTORY_BUYER)
+    url = await _lot(client, grower)
+    await client.post(f"{url}/reserve", json={"weight_kg": 10}, headers=buyer)
+
+    for res in (
+        await client.patch(url, json={"declared_weight_kg": 900}, headers=grower),
+        await client.post(f"{url}/cancel", headers=grower),
+    ):
+        assert (res.status_code, res.json()["code"]) == (409, "LOT_ALREADY_ALLOCATED")
+
+    await client.post(f"{url}/grading-cards", json=DRAFT_CARD, headers=kcs)
+    assert await _sign(client, url, kcs) == 200
+    assert (await client.get(url, headers=grower)).json()["status"] == "partially_allocated"
+
+
+async def test_other_growers_cannot_touch_a_lot(
+    client: AsyncClient, db_session: AsyncSession, frozen_now: None
+) -> None:
+    owner = await _auth_headers(client, db_session, UserRole.GROWER)
+    other = await _auth_headers(client, db_session, UserRole.GROWER)
+    url = await _lot(client, owner)
+
+    for res in (
+        await client.patch(url, json={"crates_total": 10}, headers=other),
+        await client.post(f"{url}/cancel", headers=other),
+    ):
+        assert (res.status_code, res.json()["code"]) == (403, "LOT_ACCESS_FORBIDDEN")

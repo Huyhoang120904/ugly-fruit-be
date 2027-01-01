@@ -5,7 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator
 
 from src.core.enums import Cultivar, GradingCardStatus, LotStatus, SpecEvaluationStatus
 from src.schemas.common import OffsetDateTime, UtcDateTime
@@ -15,7 +15,6 @@ WeightKg = Annotated[
     Decimal,
     PlainSerializer(lambda v: float(v), return_type=float, when_used="json"),
 ]
-
 
 DeclaredWeightKg = Annotated[Decimal, Field(gt=0, le=50_000, decimal_places=2)]
 CratesTotal = Annotated[int, Field(gt=0, le=5_000)]
@@ -97,6 +96,38 @@ class LotCreate(BaseModel):
     declared_weight_kg: DeclaredWeightKg
     crates_total: CratesTotal
     notes: str | None = Field(default=None, max_length=1000)
+
+
+class LotUpdate(BaseModel):
+    """Partial update. Omitted fields are kept; null clears only `harvested_at` and `notes`."""
+
+    cultivar: Cultivar | None = None
+    farm_name: str | None = Field(default=None, min_length=2, max_length=160)
+    province: str | None = Field(default=None, min_length=2, max_length=80)
+    province_code: str | None = Field(default=None, max_length=16)
+    harvest_date: date | None = None
+    ripeness: RipenessProfile | None = None
+    harvested_at: OffsetDateTime | None = None
+    declared_weight_kg: DeclaredWeightKg | None = None
+    crates_total: CratesTotal | None = None
+    notes: str | None = Field(default=None, max_length=1000)
+
+    # Field validators skip defaults, so this only fires for a null the client actually sent.
+    @field_validator(
+        "cultivar",
+        "farm_name",
+        "province",
+        "harvest_date",
+        "ripeness",
+        "declared_weight_kg",
+        "crates_total",
+        mode="before",
+    )
+    @classmethod
+    def _reject_null(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("This field is required and cannot be null.")
+        return value
 
 
 class LotRead(BaseModel):

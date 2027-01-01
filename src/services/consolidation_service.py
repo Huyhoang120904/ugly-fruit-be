@@ -72,7 +72,7 @@ SOLO_TRIP_PENALTY_KM = 12.0
 TRIP_COLORS: tuple[str, ...] = ("#0284C7", "#7C3AED", "#0F766E", "#BE123C")
 
 EXCLUDED_LOT_STATUSES: frozenset[str] = frozenset(
-    {LotStatus.CLOSED.value, LotStatus.FULLY_ALLOCATED.value}
+    {LotStatus.CLOSED.value, LotStatus.CANCELLED.value, LotStatus.FULLY_ALLOCATED.value}
 )
 
 # Peak-hour truck ban windows as (start_min, end_min, label)
