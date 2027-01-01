@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import utc_now
-from src.core.enums import Cultivar, GradingCardStatus, LotStatus, UserRole
+from src.core.enums import Cultivar, GradingCardStatus, LotStatus, OfferCloseReason, UserRole
 from src.core.exceptions import (
     BadRequestError,
     ConflictError,
@@ -20,6 +20,7 @@ from src.models.lot import GradingCardRevision, Lot
 from src.models.user import User
 from src.repositories.identity_repository import FactoryRepository
 from src.repositories.lot_repository import GradingCardRepository, LotRepository
+from src.repositories.offer_repository import LotOfferRepository
 from src.schemas.consolidation import RipenessProfile
 from src.schemas.lot import (
     GradingCardDraftCreate,
@@ -187,6 +188,7 @@ class LotService:
         self.lot_repo = LotRepository(db)
         self.card_repo = GradingCardRepository(db)
         self.factory_repo = FactoryRepository(db)
+        self.offer_repo = LotOfferRepository(db)
 
     async def _next_lot_code(self, province: str, harvest_date: date) -> str:
         prefix = f"LOT-{province_to_code(province)}-{harvest_date.strftime('%Y%m%d')}-"
@@ -339,6 +341,7 @@ class LotService:
             for card in lot.grading_cards:
                 card.status = GradingCardStatus.SUPERSEDED.value
             lot.status = LotStatus.AWAITING_QA.value
+            await self.offer_repo.void_live(OfferCloseReason.LOT_CHANGED, lot_id=lot.id)
         await self.lot_repo.commit()
         return await self.get_lot_detail(lot_id)
 
@@ -349,6 +352,7 @@ class LotService:
         ensure_lot_active(lot)
         ensure_lot_unallocated(lot)
         lot.status = LotStatus.CANCELLED.value
+        await self.offer_repo.void_live(OfferCloseReason.LOT_CANCELLED, lot_id=lot.id)
         await self.lot_repo.commit()
         return await self.get_lot_detail(lot_id)
 

@@ -10,7 +10,9 @@ from src.dependencies.auth import get_current_user, require_roles
 from src.dependencies.db import DbSession
 from src.models.user import User
 from src.schemas.demand import DemandCreate, DemandFactoryOption, DemandRead, DemandUpdate
+from src.schemas.offer import LotMatch
 from src.services.demand_service import DemandService
+from src.services.offer_service import OfferService
 from src.utils.pagination import PaginatedResponse
 
 router = APIRouter(prefix="/demands", tags=["Demands"])
@@ -74,6 +76,16 @@ async def get_demand(
 ) -> DemandRead:
     """Return one demand within the caller's scope."""
     return await DemandService(db).get_demand(demand_id, current_user)
+
+
+@router.get("/{demand_id}/matches", response_model=list[LotMatch])
+async def get_demand_matches(
+    demand_id: uuid.UUID,
+    db: DbSession,
+    current_user: SignedInUser,
+) -> list[LotMatch]:
+    """Lots that could be offered for this demand; growers get only their own."""
+    return await OfferService(db).list_matches(demand_id, current_user)
 
 
 @router.patch("/{demand_id}", response_model=DemandRead)

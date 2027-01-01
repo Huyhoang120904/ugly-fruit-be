@@ -188,6 +188,7 @@ async def test_create_returns_full_demand_read(client: AsyncClient, world: World
     assert body["max_defect_pct"] == 8
     assert body["notes"] == "Giao tại cổng số 2"
     assert body["status"] == "open"
+    assert (body["confirmed_kg"], body["remaining_kg"]) == (0, 1500.5)
     assert _instant(body["created_at"])
     assert _instant(body["updated_at"])
     assert "contact_name" not in body and "contact_phone" not in body
@@ -567,7 +568,12 @@ async def test_patch_is_partial_and_explicit_null_clears(client: AsyncClient, wo
 
     partial = await client.patch(url, json={"quantity_kg": 3000}, headers=world.buyer)
     assert partial.status_code == 200, partial.text
-    expected = {**demand, "quantity_kg": 3000, "updated_at": partial.json()["updated_at"]}
+    expected = {
+        **demand,
+        "quantity_kg": 3000,
+        "remaining_kg": 3000,
+        "updated_at": partial.json()["updated_at"],
+    }
     assert partial.json() == expected
 
     cleared = await client.patch(

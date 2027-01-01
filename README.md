@@ -85,6 +85,13 @@ docker compose up --build -d
 | `GET` | `/api/v1/lots/{lot_id}` | Public lot detail with full append-only grading card revision history |
 | `POST` | `/api/v1/lots/{lot_id}/grading-cards` | Create next revision draft & compute `low_sample_power` (RBAC: `qa_reviewer`, `admin`) |
 | `POST` | `/api/v1/lots/{lot_id}/grading-cards/{revision}/sign` | Sign revision with canonical SHA-256 hash (RBAC: `qa_reviewer`, `admin`) |
+| `GET` | `/api/v1/demands/{demand_id}/matches` | Whole lots that can be offered for a demand, max 100 (growers see their own) |
+| `GET` | `/api/v1/offers` | Paginated offers in the caller's scope (`group=open\|confirmed\|closed`, `demand_id`) |
+| `POST` | `/api/v1/offers` | Offer a lot (`grower`) or invite it (`factory_buyer`), whole lot only |
+| `POST` | `/api/v1/offers/{offer_id}/accept` | Grower accepts an invite |
+| `POST` | `/api/v1/offers/{offer_id}/confirm` | `factory_buyer` locks the lot; needs a passing card signed for that factory |
+| `POST` | `/api/v1/offers/{offer_id}/decline` | Turn down an invite (`grower`) or an offer (`factory_buyer`) |
+| `POST` | `/api/v1/offers/{offer_id}/withdraw` | Take back an invite (`factory_buyer`) or an offer (`grower`) |
 
 ## CI/CD & Automation
 

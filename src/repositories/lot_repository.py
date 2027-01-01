@@ -1,16 +1,25 @@
 """Async SQLAlchemy repositories for Lot and GradingCardRevision models."""
 
 import uuid
+from collections.abc import Collection
+from datetime import date
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.orm import selectinload
 
-from src.core.enums import Cultivar, LotStatus
+from src.core.enums import Cultivar, GradingCardStatus, LotStatus
 from src.models.lot import GradingCardRevision, Lot
 from src.repositories.base import BaseRepository
 
 # Every card handed out carries its factory's name.
 _WITH_CARDS = selectinload(Lot.grading_cards).selectinload(GradingCardRevision.factory)
+
+
+def grower_lot_filter(user_id: uuid.UUID, organization_id: uuid.UUID | None) -> ColumnElement[bool]:
+    """SQL form of `can_grower_access_lot`: lots the grower created or their organization owns."""
+    if organization_id is None:
+        return Lot.created_by_user_id == user_id
+    return or_(Lot.organization_id == organization_id, Lot.created_by_user_id == user_id)
 
 
 class LotRepository(BaseRepository[Lot]):
@@ -57,6 +66,28 @@ class LotRepository(BaseRepository[Lot]):
         stmt = select(func.count(Lot.id)).where(Lot.lot_code.like(f"{prefix}%"))
         result = await self.db.execute(stmt)
         return int(result.scalar_one())
+
+    async def list_matchable(
+        self,
+        *,
+        cultivar: str,
+        ripeness: Collection[str],
+        harvested_on_or_before: date,
+        statuses: Collection[str],
+        owner: tuple[uuid.UUID, uuid.UUID | None] | None = None,
+    ) -> list[Lot]:
+        """Whole lots worth checking against a demand, optionally one grower's (user, org)."""
+        filters = [
+            Lot.cultivar == cultivar,
+            Lot.ripeness.in_(ripeness),
+            Lot.harvest_date <= harvested_on_or_before,
+            Lot.status.in_(statuses),
+            Lot.available_weight_kg == Lot.declared_weight_kg,
+        ]
+        if owner is not None:
+            filters.append(grower_lot_filter(*owner))
+        stmt = select(Lot).where(*filters).execution_options(populate_existing=True)
+        return list((await self.db.execute(stmt)).scalars().all())
 
     async def list_paginated(
         self,
@@ -130,6 +161,22 @@ class GradingCardRepository(BaseRepository[GradingCardRevision]):
         )
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none()
+
+    async def list_signed(
+        self, lot_ids: Collection[uuid.UUID], factory_ids: Collection[uuid.UUID]
+    ) -> list[GradingCardRevision]:
+        """Signed cards of these lots made for these factories, newest revision first."""
+        stmt = (
+            select(GradingCardRevision)
+            .where(
+                GradingCardRevision.lot_id.in_(lot_ids),
+                GradingCardRevision.factory_id.in_(factory_ids),
+                GradingCardRevision.status == GradingCardStatus.SIGNED.value,
+            )
+            .order_by(GradingCardRevision.revision.desc())
+            .execution_options(populate_existing=True)
+        )
+        return list((await self.db.execute(stmt)).scalars().all())
 
     async def get_max_revision(self, lot_id: uuid.UUID) -> int:
         """Return the highest revision number for a lot, or 0 if none exist."""
