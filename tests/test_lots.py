@@ -150,7 +150,8 @@ async def test_grading_card_draft_sign_immutability_and_supersede(
         headers=grower_headers,
     )
     assert forbidden_draft.status_code == 403
-    assert forbidden_draft.json()["code"] == "INSUFFICIENT_ROLE"
+    # Growers may draft, but a draft carrying a suitability verdict is KCS-only.
+    assert forbidden_draft.json()["code"] == "GROWER_CANNOT_EVALUATE"
 
     # crates_total = 42 -> min crates = max(3, ceil(4.2)) = 5; fruits < 48 => low_sample_power=True
     draft_v1_res = await client.post(
@@ -598,5 +599,53 @@ async def test_other_growers_cannot_touch_a_lot(
     for res in (
         await client.patch(url, json={"crates_total": 10}, headers=other),
         await client.post(f"{url}/cancel", headers=other),
+        await client.post(f"{url}/grading-cards", json=DRAFT_CARD, headers=other),
     ):
         assert (res.status_code, res.json()["code"]) == (403, "LOT_ACCESS_FORBIDDEN")
+
+
+async def test_grower_drafts_card_and_only_kcs_approves(
+    client: AsyncClient, db_session: AsyncSession, frozen_now: None
+) -> None:
+    grower = await _auth_headers(client, db_session, UserRole.GROWER)
+    kcs = await _auth_headers(client, db_session, UserRole.FACTORY_KCS)
+    url = await _lot(client, grower)
+
+    too_many = await client.post(
+        f"{url}/grading-cards", json={**DRAFT_CARD, "crates_sampled": 43}, headers=grower
+    )
+    assert (too_many.status_code, too_many.json()["code"]) == (400, "CRATES_SAMPLED_EXCEEDS_TOTAL")
+    draft = await client.post(f"{url}/grading-cards", json=DRAFT_CARD, headers=grower)
+    assert (draft.status_code, draft.json()["drafted_by_role"]) == (201, "grower")
+    assert await _sign(client, url, grower) == 403
+    assert (await client.get(url, headers=grower)).json()["status"] == "awaiting_qa"
+
+    # The grower's own figures never become a KCS approval; KCS records its own card.
+    refused = await client.post(
+        f"{url}/grading-cards/1/sign", json={"reviewer_name": "KCS Lan"}, headers=kcs
+    )
+    assert (refused.status_code, refused.json()["code"]) == (409, "GROWER_DRAFT_NOT_SIGNABLE")
+    own = await client.post(f"{url}/grading-cards", json=DRAFT_CARD, headers=kcs)
+    assert own.status_code == 201
+    assert await _sign(client, url, kcs, revision=2) == 200
+    late = await client.post(f"{url}/grading-cards", json=DRAFT_CARD, headers=grower)
+    assert (late.status_code, late.json()["code"]) == (409, "LOT_NOT_AWAITING_QA")
+
+
+async def test_grower_draft_sources_are_labelled_by_the_server(
+    client: AsyncClient, db_session: AsyncSession, frozen_now: None
+) -> None:
+    grower = await _auth_headers(client, db_session, UserRole.GROWER)
+    url = await _lot(client, grower)
+    claimed = {
+        **DRAFT_CARD,
+        "visual_assessment": {"source_type": "qa", "defect_rate_pct": 1},
+        "physical_measurements": [
+            {"metric": "brix", "value": 14, "unit": "Bx", "source_type": "instrument"}
+        ],
+    }
+
+    card = (await client.post(f"{url}/grading-cards", json=claimed, headers=grower)).json()
+
+    assert card["visual_assessment"]["source_type"] == "grower"
+    assert [m["source_type"] for m in card["physical_measurements"]] == ["grower"]

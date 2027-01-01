@@ -134,14 +134,14 @@ async def post_grading_card_draft(
     lot_id: uuid.UUID,
     payload: GradingCardDraftCreate,
     db: DbSession,
-    _current_user: Annotated[
+    current_user: Annotated[
         User,
-        Depends(require_roles(UserRole.FACTORY_KCS, UserRole.ADMIN)),
+        Depends(require_roles(UserRole.GROWER, UserRole.FACTORY_KCS, UserRole.ADMIN)),
     ],
 ) -> GradingCardRead:
     """Create the next grading card revision draft and compute sample power flag."""
     service = LotService(db)
-    card = await service.create_grading_card_draft(lot_id, payload)
+    card = await service.create_grading_card_draft(lot_id, payload, author=current_user)
     return GradingCardRead.model_validate(card)
 
 

@@ -352,10 +352,36 @@ class LotService:
         self,
         lot_id: uuid.UUID,
         payload: GradingCardDraftCreate,
+        *,
+        author: User | None = None,
     ) -> GradingCardRevision:
-        """Create the next sequential grading card draft revision for a lot."""
+        """Create the next grading card draft. Growers may draft but never judge suitability."""
         lot = await self._lock_lot(lot_id)
+        if author is not None:
+            ensure_lot_access(author, lot)
         ensure_lot_active(lot)
+        if author is not None and author.role == UserRole.GROWER.value:
+            if payload.factory_spec_evaluation:
+                raise ForbiddenError(
+                    "Điểm gom chỉ lập phiếu nháp, KCS mới được kết luận đạt hay không đạt.",
+                    code="GROWER_CANNOT_EVALUATE",
+                )
+            if lot.status != LotStatus.AWAITING_QA.value:
+                raise ConflictError(
+                    "Lô đã được kiểm định nên không thể lập thêm phiếu nháp.",
+                    code="LOT_NOT_AWAITING_QA",
+                )
+        if payload.crates_sampled > lot.crates_total:
+            raise BadRequestError(
+                "Số sọt lấy mẫu không được nhiều hơn tổng số sọt của lô.",
+                code="CRATES_SAMPLED_EXCEEDS_TOTAL",
+            )
+        visual = payload.visual_assessment
+        measurements = [m.model_dump(mode="json") for m in payload.physical_measurements]
+        if author is not None and author.role == UserRole.GROWER.value:
+            # The server labels the source, so a grower's figures never read as KCS or instrument.
+            visual = {**visual, "source_type": "grower"}
+            measurements = [{**m, "source_type": "grower"} for m in measurements]
         current_max = await self.card_repo.get_max_revision(lot.id)
         next_revision = current_max + 1
 
@@ -368,14 +394,14 @@ class LotService:
         card = GradingCardRevision(
             lot_id=lot.id,
             revision=next_revision,
+            created_by_user_id=author.id if author is not None else None,
+            drafted_by_role=author.role if author is not None else None,
             status=GradingCardStatus.DRAFT.value,
             crates_sampled=payload.crates_sampled,
             fruits_inspected=payload.fruits_inspected,
             low_sample_power=low_power,
-            visual_assessment=payload.visual_assessment,
-            physical_measurements=[
-                item.model_dump(mode="json") for item in payload.physical_measurements
-            ],
+            visual_assessment=visual,
+            physical_measurements=measurements,
             factory_spec_evaluation=[
                 item.model_dump(mode="json") for item in payload.factory_spec_evaluation
             ],
@@ -406,6 +432,12 @@ class LotService:
             raise ConflictError(
                 f"Grading card revision {revision} is already '{target.status}' and immutable.",
                 code="GRADING_CARD_ALREADY_SIGNED",
+            )
+
+        if target.drafted_by_role == UserRole.GROWER.value:
+            raise ConflictError(
+                "Phiếu nháp do điểm gom lập chỉ để tham khảo. KCS cần lập phiếu riêng rồi ký.",
+                code="GROWER_DRAFT_NOT_SIGNABLE",
             )
 
         signed_at = utc_now()

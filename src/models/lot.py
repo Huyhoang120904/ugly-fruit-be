@@ -106,6 +106,13 @@ class GradingCardRevision(TimestampMixin, Base):
         nullable=False,
     )
     revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # Role of the author, so a grower's own draft is never mistaken for a KCS inspection.
+    drafted_by_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
     status: Mapped[str] = mapped_column(
         String(24),
         index=True,

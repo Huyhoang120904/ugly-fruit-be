@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator
 
-from src.core.enums import Cultivar, GradingCardStatus, LotStatus, SpecEvaluationStatus
+from src.core.enums import Cultivar, GradingCardStatus, LotStatus, SpecEvaluationStatus, UserRole
 from src.schemas.common import OffsetDateTime, UtcDateTime
 from src.schemas.consolidation import RipenessProfile
 
@@ -21,12 +21,12 @@ CratesTotal = Annotated[int, Field(gt=0, le=5_000)]
 
 
 class PhysicalMeasurement(BaseModel):
-    """Instrument-recorded or QA-verified physical quality measurement."""
+    """Instrument-recorded, QA-verified or grower-declared physical quality measurement."""
 
     metric: str = Field(min_length=1, max_length=64)
     value: float
     unit: str = Field(min_length=1, max_length=24)
-    source_type: Literal["ai_vision", "instrument", "qa"] = "instrument"
+    source_type: Literal["ai_vision", "instrument", "qa", "grower"] = "instrument"
     device_id: str | None = Field(default=None, max_length=80)
     sample_count: int | None = Field(default=None, ge=1)
 
@@ -63,6 +63,7 @@ class GradingCardSummary(BaseModel):
     id: uuid.UUID
     revision: int
     status: GradingCardStatus
+    drafted_by_role: UserRole | None = None
     crates_sampled: int
     fruits_inspected: int
     low_sample_power: bool
