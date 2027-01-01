@@ -3,7 +3,6 @@
 import math
 import uuid
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
 from typing import cast
 
 from sqlalchemy.exc import IntegrityError
@@ -467,27 +466,3 @@ class LotService:
         await self.lot_repo.commit()
         await self.card_repo.refresh(target)
         return target
-
-    async def reserve_lot_weight(self, lot_id: uuid.UUID, kg: Decimal) -> Lot:
-        """Atomically reserve available lot weight using SELECT ... FOR UPDATE."""
-        if kg <= 0:
-            raise BadRequestError("Reservation weight must be positive.", code="INVALID_WEIGHT")
-
-        lot = await self._lock_lot(lot_id)
-        ensure_lot_active(lot)
-
-        if lot.available_weight_kg < kg:
-            raise ConflictError(
-                f"Requested {kg} kg exceeds available weight ({lot.available_weight_kg} kg).",
-                code="INSUFFICIENT_AVAILABLE_WEIGHT",
-            )
-
-        lot.available_weight_kg = lot.available_weight_kg - kg
-        lot.status = (
-            LotStatus.FULLY_ALLOCATED.value
-            if lot.available_weight_kg == 0
-            else LotStatus.PARTIALLY_ALLOCATED.value
-        )
-        await self.lot_repo.commit()
-        await self.lot_repo.refresh(lot)
-        return lot

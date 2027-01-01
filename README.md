@@ -85,7 +85,6 @@ docker compose up --build -d
 | `GET` | `/api/v1/lots/{lot_id}` | Public lot detail with full append-only grading card revision history |
 | `POST` | `/api/v1/lots/{lot_id}/grading-cards` | Create next revision draft & compute `low_sample_power` (RBAC: `qa_reviewer`, `admin`) |
 | `POST` | `/api/v1/lots/{lot_id}/grading-cards/{revision}/sign` | Sign revision with canonical SHA-256 hash (RBAC: `qa_reviewer`, `admin`) |
-| `POST` | `/api/v1/lots/{lot_id}/reserve` | Reserve available weight via `SELECT ... FOR UPDATE` (RBAC: `buyer`, `dispatcher`, `admin`) |
 
 ## CI/CD & Automation
 

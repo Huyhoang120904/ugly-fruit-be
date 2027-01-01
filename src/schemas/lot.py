@@ -163,9 +163,3 @@ class LotDetailRead(LotRead):
     """Detailed lot representation including full append-only grading history."""
 
     grading_cards: list[GradingCardRead] = Field(default_factory=list)
-
-
-class WeightReservationRequest(BaseModel):
-    """Request payload for concurrency-safe lot weight reservation."""
-
-    weight_kg: Decimal = Field(gt=0, decimal_places=2)

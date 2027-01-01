@@ -1,4 +1,4 @@
-"""API v1 HTTP routes for Lots, Grading Card Revisions, and stock reservation."""
+"""API v1 HTTP routes for Lots and Grading Card Revisions."""
 
 import uuid
 from typing import Annotated
@@ -18,7 +18,6 @@ from src.schemas.lot import (
     LotDetailRead,
     LotRead,
     LotUpdate,
-    WeightReservationRequest,
 )
 from src.services.lot_service import (
     LotService,
@@ -163,24 +162,3 @@ async def post_sign_grading_card(
     service = LotService(db)
     card = await service.sign_grading_card(lot_id, revision, payload)
     return GradingCardRead.model_validate(card)
-
-
-@router.post("/{lot_id}/reserve", response_model=LotRead)
-async def post_reserve_lot_weight(
-    lot_id: uuid.UUID,
-    payload: WeightReservationRequest,
-    db: DbSession,
-    _current_user: Annotated[
-        User,
-        Depends(
-            require_roles(
-                UserRole.FACTORY_BUYER,
-                UserRole.ADMIN,
-            )
-        ),
-    ],
-) -> LotRead:
-    """Atomically reserve available weight for factory processing using SELECT ... FOR UPDATE."""
-    service = LotService(db)
-    lot = await service.reserve_lot_weight(lot_id, payload.weight_kg)
-    return to_lot_read(lot)
