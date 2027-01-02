@@ -4,23 +4,26 @@ import math
 import unicodedata
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Literal
+from typing import Literal, cast
 
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql.elements import ColumnElement
 
-from src.core.enums import LotStatus, UserRole
+from src.core.enums import UserRole
 from src.core.exceptions import BadRequestError, ForbiddenError, NotFoundError
+from src.models.demand import FactoryDemand
 from src.models.identity import CollectionPoint, Factory
 from src.models.lot import Lot
+from src.models.offer import LotOffer
 from src.models.user import User
 from src.repositories.identity_repository import (
     CollectionPointRepository,
     OrganizationMemberRepository,
 )
+from src.repositories.trip_repository import TripRepository
 from src.schemas.consolidation import (
     CandidateCollectionPoint,
     CandidateFactory,
@@ -37,6 +40,7 @@ from src.schemas.consolidation import (
     StackingStatus,
     UnassignedLot,
 )
+from src.services.lot_service import can_grower_access_lot
 from src.services.vietmap_service import (
     HAVERSINE_ROAD_FACTOR,
     RouteResult,
@@ -44,6 +48,7 @@ from src.services.vietmap_service import (
     VietMapService,
     haversine_km,
 )
+from src.utils import clock
 
 # Physical crate and truck constants (bản fix §3 & MVP-2026-12-26.md)
 CRATE_TARE_KG = Decimal("1.8")
@@ -70,10 +75,6 @@ CO2_KG_PER_LITER = Decimal("2.69")
 SOLO_TRIP_PENALTY_KM = 12.0
 
 TRIP_COLORS: tuple[str, ...] = ("#0284C7", "#7C3AED", "#0F766E", "#BE123C")
-
-EXCLUDED_LOT_STATUSES: frozenset[str] = frozenset(
-    {LotStatus.CLOSED.value, LotStatus.CANCELLED.value, LotStatus.FULLY_ALLOCATED.value}
-)
 
 # Peak-hour truck ban windows as (start_min, end_min, label)
 DONG_NAI_BAN_WINDOWS: tuple[tuple[int, int, str], ...] = (
@@ -110,6 +111,9 @@ class PlanningLot:
     feeder_transfer_required: bool
     estimated_feeder_cost_vnd: int
     origin_point_id: uuid.UUID | None = None
+    ripeness: str | None = None
+    offer_id: uuid.UUID | None = None
+    is_own: bool = True
 
 
 @dataclass(frozen=True)
@@ -232,6 +236,12 @@ def allocate_largest_remainder(
     for idx in ranked_indices[:remaining_steps]:
         allocated_steps[idx] += 1
 
+    if effective_step > 1 and any(
+        steps * effective_step > lot.solo_cost_vnd
+        for steps, lot in zip(allocated_steps, lots, strict=True)
+    ):
+        return allocate_largest_remainder(trip_total_vnd, lots, 1)
+
     outputs: list[AllocationOutput] = []
     for idx, lot in enumerate(lots):
         allocated_vnd = allocated_steps[idx] * effective_step
@@ -298,6 +308,14 @@ def _route_estimate_km(
     return total * float(HAVERSINE_ROAD_FACTOR) + SOLO_TRIP_PENALTY_KM
 
 
+def _crate_limit(lots: list[PlanningLot]) -> int:
+    return FIRM_MAX_CRATES if all(lot.ripeness == "firm" for lot in lots) else SOFT_RIPE_MAX_CRATES
+
+
+def _fits_crates(lots: list[PlanningLot]) -> bool:
+    return sum(lot.crates_total for lot in lots) <= _crate_limit(lots)
+
+
 def solve_clusters(
     lots: list[PlanningLot],
     *,
@@ -309,8 +327,7 @@ def solve_clusters(
     """Partition lots into valid 1..max_stops trips minimizing road km + trip penalty.
 
     Uses exact bitmask DP for N <= 9 and bearing-sweep greedy for N > 9.
-    Never splits an individual lot and intentionally permits soft-ripe crate overflows
-    so the stacking guard flags them visibly instead of silently altering lots.
+    Each cluster carries whole lots within its payload and stacking limits.
     """
     n = len(lots)
     if n == 0:
@@ -326,7 +343,7 @@ def solve_clusters(
                 continue
             members = [lots[i] for i in range(n) if mask & (1 << i)]
             gross_sum = sum((m.gross_weight_kg for m in members), Decimal("0"))
-            if gross_sum > vehicle_payload_kg:
+            if gross_sum > vehicle_payload_kg or not _fits_crates(members):
                 continue
             ordered = _order_farthest_first(members, dest_lat, dest_lng)
             subset_cost[mask] = (_route_estimate_km(ordered, dest_lat, dest_lng), ordered)
@@ -378,7 +395,8 @@ def solve_clusters(
     current_gross = Decimal("0")
     for lot in sorted_by_bearing:
         if current and (
-            len(current) >= max_stops_per_trip
+            not _fits_crates([*current, lot])
+            or len(current) >= max_stops_per_trip
             or current_gross + lot.gross_weight_kg > vehicle_payload_kg
         ):
             greedy_clusters.append(_order_farthest_first(current, dest_lat, dest_lng))
@@ -506,36 +524,26 @@ class ConsolidationService:
         )
         factories = list((await self.db.execute(factories_stmt)).scalars().all())
 
-        lot_filters: list[ColumnElement[bool]] = [Lot.status.notin_(EXCLUDED_LOT_STATUSES)]
-        if current_user.role == UserRole.GROWER.value:
-            if current_user.primary_org_id is not None:
-                lot_filters.append(
-                    or_(
-                        Lot.organization_id == current_user.primary_org_id,
-                        Lot.created_by_user_id == current_user.id,
-                    )
-                )
-            else:
-                lot_filters.append(Lot.created_by_user_id == current_user.id)
-
-        lots_stmt = (
-            select(Lot).where(*lot_filters).order_by(Lot.harvest_date.asc(), Lot.created_at.desc())
+        rows = (
+            await TripRepository(self.db).eligible()
+            if current_user.role in ("admin", "grower")
+            else []
         )
-        lots = list((await self.db.execute(lots_stmt)).scalars().all())
-
-        cp_ids = {lot.collection_point_id for lot in lots if lot.collection_point_id is not None}
-        cp_map: dict[uuid.UUID, CollectionPoint] = {}
-        if cp_ids:
-            cp_rows = (
-                (
-                    await self.db.execute(
-                        select(CollectionPoint).where(CollectionPoint.id.in_(cp_ids))
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            cp_map = {row.id: row for row in cp_rows}
+        own_pairs = {
+            (offer.factory_id, demand.receiving_date)
+            for offer, lot, demand, _ in rows
+            if can_grower_access_lot(current_user, lot)
+        }
+        candidates = []
+        for offer, lot, demand, cp in rows:
+            own = current_user.role == "grower" and can_grower_access_lot(current_user, lot)
+            if (
+                current_user.role == "grower"
+                and (offer.factory_id, demand.receiving_date) not in own_pairs
+            ):
+                continue
+            hidden = current_user.role == "grower" and not own
+            candidates.append(self._to_candidate_lot(lot, cp, offer, demand, own, hidden))
 
         return ConsolidationCandidatesResponse(
             own_collection_point=(
@@ -572,16 +580,18 @@ class ConsolidationService:
                 )
                 for fac in factories
             ],
-            lots=[
-                self._to_candidate_lot(
-                    lot, cp_map.get(lot.collection_point_id) if lot.collection_point_id else None
-                )
-                for lot in lots
-            ],
+            lots=candidates,
         )
 
     @staticmethod
-    def _to_candidate_lot(lot: Lot, cp: CollectionPoint | None) -> CandidateLot:
+    def _to_candidate_lot(
+        lot: Lot,
+        cp: CollectionPoint | None,
+        offer: LotOffer,
+        demand: FactoryDemand,
+        own: bool,
+        hidden: bool,
+    ) -> CandidateLot:
         return CandidateLot(
             id=lot.id,
             lot_code=lot.lot_code,
@@ -593,14 +603,23 @@ class ConsolidationService:
             available_weight_kg=float(lot.available_weight_kg),
             crates_total=lot.crates_total,
             status=lot.status,
-            collection_point_id=lot.collection_point_id,
-            geo_lat=float(cp.geo_lat) if cp is not None else None,
-            geo_lng=float(cp.geo_lng) if cp is not None else None,
-            truck_2t_accessible=cp.truck_2t_accessible if cp is not None else None,
-            feeder_transfer_required=cp.feeder_transfer_required if cp is not None else False,
+            offer_id=offer.id,
+            factory_id=offer.factory_id,
+            receiving_date=demand.receiving_date,
+            window_start=demand.window_start.strftime("%H:%M") if demand.window_start else None,
+            window_end=demand.window_end.strftime("%H:%M") if demand.window_end else None,
+            ripeness=cast(Literal["firm", "soft_ripe"] | None, lot.ripeness),
+            is_own=own,
+            collection_point_id=None if hidden else lot.collection_point_id,
+            geo_lat=float(cp.geo_lat) if cp is not None and not hidden else None,
+            geo_lng=float(cp.geo_lng) if cp is not None and not hidden else None,
+            truck_2t_accessible=cp.truck_2t_accessible if cp is not None and not hidden else None,
+            feeder_transfer_required=cp.feeder_transfer_required
+            if cp is not None and not hidden
+            else False,
             estimated_feeder_cost_vnd=(
                 int(cp.estimated_feeder_cost_vnd)
-                if cp is not None and cp.estimated_feeder_cost_vnd is not None
+                if cp is not None and not hidden and cp.estimated_feeder_cost_vnd is not None
                 else None
             ),
         )
@@ -643,54 +662,36 @@ class ConsolidationService:
         self,
         current_user: User,
         payload: ConsolidationPlanRequest,
+        *,
+        include_all_reasons: bool,
     ) -> tuple[list[PlanningLot], list[UnassignedLot]]:
-        filters: list[ColumnElement[bool]] = [Lot.status.notin_(EXCLUDED_LOT_STATUSES)]
-        if payload.lot_ids:
-            filters.append(Lot.id.in_(payload.lot_ids))
-        elif current_user.role == UserRole.GROWER.value:
-            if current_user.primary_org_id is not None:
-                filters.append(
-                    or_(
-                        Lot.organization_id == current_user.primary_org_id,
-                        Lot.created_by_user_id == current_user.id,
-                    )
-                )
-            else:
-                filters.append(Lot.created_by_user_id == current_user.id)
-
-        lots = list((await self.db.execute(select(Lot).where(*filters))).scalars().all())
-
-        if current_user.role == UserRole.GROWER.value:
-            for lot in lots:
-                is_owner = (lot.created_by_user_id == current_user.id) or (
-                    current_user.primary_org_id is not None
-                    and lot.organization_id == current_user.primary_org_id
-                )
-                if not is_owner:
-                    raise ForbiddenError(
-                        "Bạn không có quyền lập kế hoạch gom chuyến cho lô của HTX/nhà vườn khác.",
-                        code="LOT_ACCESS_FORBIDDEN",
-                    )
-
-        cp_ids = {lot.collection_point_id for lot in lots if lot.collection_point_id is not None}
-        cp_map: dict[uuid.UUID, CollectionPoint] = {}
-        if cp_ids:
-            rows = (
-                (
-                    await self.db.execute(
-                        select(CollectionPoint).where(CollectionPoint.id.in_(cp_ids))
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            cp_map = {row.id: row for row in rows}
-
+        rows = await TripRepository(self.db).eligible(
+            factory_id=payload.factory_id,
+            receiving_date=payload.receiving_date,
+            lot_ids=payload.lot_ids,
+        )
         plannable: list[PlanningLot] = []
         unassigned: list[UnassignedLot] = []
-        for lot in lots:
-            cp = cp_map.get(lot.collection_point_id) if lot.collection_point_id else None
+        arrival = time.fromisoformat(payload.target_arrival_time)
+        for offer, lot, demand, cp in rows:
+            own = current_user.role == "grower" and can_grower_access_lot(current_user, lot)
+            if (
+                demand.window_start
+                and demand.window_end
+                and not demand.window_start <= arrival <= demand.window_end
+            ):
+                if include_all_reasons or own or current_user.role == "admin":
+                    unassigned.append(
+                        UnassignedLot(
+                            lot_code=lot.lot_code,
+                            farm_name=lot.farm_name,
+                            reason="Ngoài khung giờ tiếp nhận.",
+                        )
+                    )
+                continue
             if cp is None:
+                if not include_all_reasons and not own and current_user.role == "grower":
+                    continue
                 unassigned.append(
                     UnassignedLot(
                         lot_code=lot.lot_code,
@@ -702,6 +703,8 @@ class ConsolidationService:
             net_kg = Decimal(str(lot.declared_weight_kg))
             gross_kg = net_kg + Decimal(lot.crates_total) * CRATE_TARE_KG
             if gross_kg > payload.vehicle_payload_kg:
+                if not include_all_reasons and not own and current_user.role == "grower":
+                    continue
                 unassigned.append(
                     UnassignedLot(
                         lot_code=lot.lot_code,
@@ -732,6 +735,9 @@ class ConsolidationService:
                     feeder_transfer_required=cp.feeder_transfer_required,
                     estimated_feeder_cost_vnd=feeder_cost,
                     origin_point_id=cp.id,
+                    offer_id=offer.id,
+                    ripeness=lot.ripeness,
+                    is_own=own,
                 )
             )
         return plannable, unassigned
@@ -773,6 +779,7 @@ class ConsolidationService:
             plannable.append(
                 PlanningLot(
                     lot_code=lot_code,
+                    ripeness=payload.ripeness_profile,
                     farm_name=item.farm_name.strip(),
                     province=item.province.strip(),
                     geo_lat=float(item.geo_lat),
@@ -793,20 +800,47 @@ class ConsolidationService:
         payload: ConsolidationPlanRequest,
         *,
         http_client: httpx.AsyncClient | None = None,
+        exact_group: bool = False,
     ) -> ConsolidationPlanResponse:
         """Compute optimal trips, solo baselines, constraints, and exact freight splits."""
+        grower_view = payload.source_mode == "real_db" and current_user.role == "grower"
+        if payload.source_mode == "real_db":
+            if current_user.role not in ("grower", "admin"):
+                raise ForbiddenError("Vai trò không phù hợp.", code="INSUFFICIENT_ROLE")
+            if payload.factory_id is None:
+                raise BadRequestError("Cần chọn nhà máy.", code="DESTINATION_REQUIRED")
+            if payload.receiving_date is None:
+                raise BadRequestError("Cần chọn ngày nhận.", code="RECEIVING_DATE_REQUIRED")
+            if payload.receiving_date < clock.vn_today():
+                raise BadRequestError("Ngày nhận đã qua.", code="RECEIVING_DATE_IN_PAST")
+            payload = payload.model_copy(
+                update={
+                    "max_stops_per_trip": 3,
+                    "vehicle_payload_kg": Decimal("2000"),
+                    "include_empty_crate_return_fee": True,
+                }
+            )
         destination, dest_factory_id = await self._resolve_destination(payload)
         is_simulated = payload.source_mode == "sandbox"
 
         if is_simulated:
             plannable, unassigned = self._load_sandbox_lots(payload)
         else:
-            plannable, unassigned = await self._load_real_db_lots(current_user, payload)
+            plannable, unassigned = await self._load_real_db_lots(
+                current_user, payload, include_all_reasons=exact_group
+            )
 
         batch = RoutingBatchContext()
-        crate_limit = (
-            SOFT_RIPE_MAX_CRATES if payload.ripeness_profile == "soft_ripe" else FIRM_MAX_CRATES
-        )
+        for lot in plannable:
+            if not _fits_crates([lot]) and (exact_group or not grower_view or lot.is_own):
+                unassigned.append(
+                    UnassignedLot(
+                        lot_code=lot.lot_code,
+                        farm_name=lot.farm_name,
+                        reason=f"Số sọt vượt giới hạn {_crate_limit([lot])} sọt.",
+                    )
+                )
+        plannable = [lot for lot in plannable if _fits_crates([lot])]
 
         if not plannable:
             empty_summary = ConsolidationSummary(
@@ -842,13 +876,19 @@ class ConsolidationService:
                 unassigned_lots=unassigned,
             )
 
-        clusters = solve_clusters(
-            plannable,
-            dest_lat=destination.geo_lat,
-            dest_lng=destination.geo_lng,
-            vehicle_payload_kg=payload.vehicle_payload_kg,
-            max_stops_per_trip=payload.max_stops_per_trip,
-        )
+        if exact_group:
+            clusters = [_order_farthest_first(plannable, destination.geo_lat, destination.geo_lng)]
+        else:
+            clusters = solve_clusters(
+                plannable,
+                dest_lat=destination.geo_lat,
+                dest_lng=destination.geo_lng,
+                vehicle_payload_kg=payload.vehicle_payload_kg,
+                max_stops_per_trip=payload.max_stops_per_trip,
+            )
+        if grower_view:
+            clusters = [cluster for cluster in clusters if any(lot.is_own for lot in cluster)]
+        plannable = [lot for cluster in clusters for lot in cluster]
         # Stable ordering by farthest origin stop first for consistent trip numbering.
         clusters.sort(
             key=lambda cluster: (
@@ -866,13 +906,15 @@ class ConsolidationService:
         client = http_client or httpx.AsyncClient(timeout=12.0)
         try:
             solo_results: dict[str, tuple[RouteResult, int]] = {}
-            solo_total_dist = Decimal("0")
-            solo_total_cost = 0
-            solo_total_co2 = Decimal("0")
 
-            # 1. Compute solo 1T baseline for each lot.
+            # Price each lot on the smallest truck that fits.
             for lot in plannable:
-                solo_gvw = TRUCK_1T_CURB_KG + lot.gross_weight_kg
+                solo_vehicle: Literal["truck_1t", "truck_2t"] = (
+                    "truck_1t" if lot.gross_weight_kg <= 1000 else "truck_2t"
+                )
+                solo_gvw = (
+                    TRUCK_1T_CURB_KG if solo_vehicle == "truck_1t" else TRUCK_2T_CURB_KG
+                ) + lot.gross_weight_kg
                 solo_route = await self.vietmap.compute_route(
                     self.db,
                     waypoints=[
@@ -888,7 +930,7 @@ class ConsolidationService:
                     is_simulated_data=is_simulated,
                     http_client=client,
                 )
-                solo_base = calc_ghn_base_cost_vnd(solo_route.road_distance_km, "truck_1t")
+                solo_base = calc_ghn_base_cost_vnd(solo_route.road_distance_km, solo_vehicle)
                 solo_loading = _round_vnd(lot.net_weight_kg * LOADING_FEE_PER_KG_VND)
                 solo_crate_ret = (
                     CRATE_RETURN_FEE_PER_LOT_VND if payload.include_empty_crate_return_fee else 0
@@ -897,10 +939,9 @@ class ConsolidationService:
                 solo_cost = (
                     solo_base + solo_loading + WAITING_FEE_PER_TRIP_VND + solo_crate_ret + solo_toll
                 )
+                if solo_vehicle == "truck_2t" and lot.feeder_transfer_required:
+                    solo_cost += lot.estimated_feeder_cost_vnd
                 solo_results[lot.lot_code] = (solo_route, solo_cost)
-                solo_total_dist += solo_route.road_distance_km
-                solo_total_cost += solo_cost
-                solo_total_co2 += calc_co2_kg(solo_route.road_distance_km, "truck_1t")
 
             # 2. Route and validate each consolidated cluster.
             trips: list[PlannedTrip] = []
@@ -910,7 +951,9 @@ class ConsolidationService:
             all_have_toll = True
             target_arrival_min = _parse_clock_minutes(payload.target_arrival_time)
 
-            for trip_idx, cluster in enumerate(clusters):
+            for cluster in clusters:
+                trip_idx = len(trips)
+                crate_limit = _crate_limit(cluster)
                 total_net = sum((lot.net_weight_kg for lot in cluster), Decimal("0"))
                 total_gross_cargo = sum((lot.gross_weight_kg for lot in cluster), Decimal("0"))
                 total_crates = sum(lot.crates_total for lot in cluster)
@@ -926,21 +969,22 @@ class ConsolidationService:
                 waypoints = [(lot.geo_lat, lot.geo_lng) for lot in cluster] + [
                     (destination.geo_lat, destination.geo_lng)
                 ]
-                trip_route = await self.vietmap.compute_route(
-                    self.db,
-                    waypoints=waypoints,
-                    gross_vehicle_weight_kg=gvw_kg,
-                    request_type="consolidated_trip",
-                    batch=batch,
-                    vehicle_profile="truck",
-                    origin_point_id=cluster[0].origin_point_id,
-                    destination_factory_id=dest_factory_id,
-                    is_simulated_data=is_simulated,
-                    http_client=client,
+                trip_route = (
+                    solo_results[cluster[0].lot_code][0]
+                    if len(cluster) == 1
+                    else await self.vietmap.compute_route(
+                        self.db,
+                        waypoints=waypoints,
+                        gross_vehicle_weight_kg=gvw_kg,
+                        request_type="consolidated_trip",
+                        batch=batch,
+                        vehicle_profile="truck",
+                        origin_point_id=cluster[0].origin_point_id,
+                        destination_factory_id=dest_factory_id,
+                        is_simulated_data=is_simulated,
+                        http_client=client,
+                    )
                 )
-
-                if trip_route.estimated_toll_vnd is None:
-                    all_have_toll = False
 
                 base_cost = calc_ghn_base_cost_vnd(trip_route.road_distance_km, vehicle_class)
                 extra_stops_fee = EXTRA_STOP_FEE_VND * max(0, len(cluster) - 1)
@@ -975,6 +1019,10 @@ class ConsolidationService:
                     + (toll_vnd or 0)
                 )
                 sum_solo_cost = sum(solo_results[lot.lot_code][1] for lot in cluster)
+                if not exact_group and len(cluster) > 1 and total_trip_cost > sum_solo_cost:
+                    clusters.extend([lot] for lot in cluster if not grower_view or lot.is_own)
+                    continue
+                all_have_toll = all_have_toll and trip_route.estimated_toll_vnd is not None
                 trip_savings = sum_solo_cost - total_trip_cost
                 trip_savings_pct = (
                     ((Decimal(trip_savings) * Decimal("100")) / Decimal(sum_solo_cost)).quantize(
@@ -1018,6 +1066,7 @@ class ConsolidationService:
                     )
                     stops.append(
                         PlannedStop(
+                            is_own=lot.is_own,
                             sequence=idx + 1,
                             stop_type="pickup",
                             lot_code=lot.lot_code,
@@ -1040,6 +1089,7 @@ class ConsolidationService:
                     )
                 stops.append(
                     PlannedStop(
+                        is_own=is_simulated,
                         sequence=len(cluster) + 1,
                         stop_type="destination",
                         lot_code=None,
@@ -1073,9 +1123,9 @@ class ConsolidationService:
 
                 # Stacking limit & 5 hard constraint checks.
                 stacking_status: StackingStatus = "ok"
-                if payload.ripeness_profile == "soft_ripe" and total_crates > SOFT_RIPE_MAX_CRATES:
+                if crate_limit == SOFT_RIPE_MAX_CRATES and total_crates > crate_limit:
                     stacking_status = "exceeds_soft_ripe_limit"
-                elif payload.ripeness_profile == "firm" and total_crates > FIRM_MAX_CRATES:
+                elif total_crates > crate_limit:
                     stacking_status = "exceeds_firm_limit"
 
                 constraint_checks = self._build_constraint_checks(
@@ -1093,6 +1143,19 @@ class ConsolidationService:
                     total_trip_cost=total_trip_cost,
                     sum_solo_cost=sum_solo_cost,
                 )
+                if not is_simulated and payload.receiving_date is not None:
+                    midnight = datetime.combine(payload.receiving_date, time.min, clock.VN_TZ)
+                    future_pickup = midnight + timedelta(minutes=trip_start_min) > clock.now()
+                    constraint_checks.append(
+                        ConstraintCheck(
+                            code="pickup_time",
+                            label="Giờ đón đầu tiên",
+                            status="pass" if future_pickup else "blocked",
+                            detail="Giờ đón đầu tiên còn ở phía trước."
+                            if future_pickup
+                            else "Đã đến hoặc qua giờ đón đầu tiên.",
+                        )
+                    )
                 can_confirm = stacking_status == "ok" and all(
                     c.status != "blocked" for c in constraint_checks
                 )
@@ -1141,6 +1204,7 @@ class ConsolidationService:
 
                 trips.append(
                     PlannedTrip(
+                        offer_ids=[lot.offer_id for lot in cluster if lot.offer_id is not None],
                         trip_code=f"TRIP-{trip_idx + 1:02d}",
                         color_hex=TRIP_COLORS[trip_idx % len(TRIP_COLORS)],
                         vehicle_class=vehicle_class,
@@ -1183,6 +1247,71 @@ class ConsolidationService:
             if owns_client:
                 await client.aclose()
 
+        visible_codes = {row.lot_code for trip in trips for row in trip.allocations}
+        plannable = [lot for lot in plannable if lot.lot_code in visible_codes]
+        solo_total_dist = sum(
+            (solo_results[lot.lot_code][0].road_distance_km for lot in plannable), Decimal(0)
+        )
+        solo_total_cost = sum(solo_results[lot.lot_code][1] for lot in plannable)
+        solo_total_co2 = sum(
+            (
+                calc_co2_kg(
+                    solo_results[lot.lot_code][0].road_distance_km,
+                    "truck_2t" if lot.gross_weight_kg > 1000 else "truck_1t",
+                )
+                for lot in plannable
+            ),
+            Decimal(0),
+        )
+        if grower_view and not exact_group:
+            for trip in trips:
+                hidden_codes = {
+                    stop.lot_code
+                    for stop in trip.stops
+                    if stop.stop_type == "pickup" and not stop.is_own
+                }
+                if hidden_codes:
+                    trip.has_hidden_stops = True
+                    trip.route_geometry = []
+                    trip.google_maps_nav_url = None
+                    trip.allocations = [
+                        row for row in trip.allocations if row.lot_code not in hidden_codes
+                    ]
+                    access = next(
+                        check for check in trip.constraint_checks if check.code == "truck_2t_access"
+                    )
+                    needs_check = [
+                        stop
+                        for stop in trip.stops
+                        if stop.stop_type == "pickup"
+                        and (
+                            stop.truck_2t_accessible is None
+                            or (
+                                trip.vehicle_class == "truck_2t"
+                                and (
+                                    stop.truck_2t_accessible is False
+                                    or stop.feeder_transfer_required
+                                )
+                            )
+                        )
+                    ]
+                    if needs_check:
+                        own_codes = [
+                            stop.lot_code for stop in needs_check if stop.is_own and stop.lot_code
+                        ]
+                        details = (
+                            ["Cần kiểm tra đường vào tại " + ", ".join(own_codes) + "."]
+                            if own_codes
+                            else []
+                        )
+                        if any(not stop.is_own for stop in needs_check):
+                            details.append("Một điểm đón khác cần được kiểm tra.")
+                        access.detail = " ".join(details)
+                    for stop in trip.stops:
+                        if stop.lot_code in hidden_codes:
+                            stop.geo_lat = stop.geo_lng = stop.truck_2t_accessible = None
+                            stop.feeder_transfer_required = False
+                            stop.feeder_cost_vnd = 0
         total_net_all = sum((lot.net_weight_kg for lot in plannable), Decimal("0"))
         total_gross_all = sum((lot.gross_weight_kg for lot in plannable), Decimal("0"))
         total_crates_all = sum(lot.crates_total for lot in plannable)

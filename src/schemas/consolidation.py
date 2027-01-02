@@ -66,6 +66,13 @@ class CandidateLot(BaseModel):
     available_weight_kg: float
     crates_total: int
     status: str
+    offer_id: uuid.UUID
+    factory_id: uuid.UUID
+    receiving_date: date
+    window_start: str | None
+    window_end: str | None
+    ripeness: RipenessProfile | None
+    is_own: bool
     collection_point_id: uuid.UUID | None = None
     geo_lat: float | None = None
     geo_lng: float | None = None
@@ -121,6 +128,7 @@ class ConsolidationPlanRequest(BaseModel):
 
     source_mode: SourceMode = "real_db"
     factory_id: uuid.UUID | None = None
+    receiving_date: date | None = None
     lot_ids: list[uuid.UUID] | None = None
     destination: DestinationInput | None = None
     sandbox_lots: list[SandboxLotInput] | None = None
@@ -145,13 +153,14 @@ class ConsolidationPlanRequest(BaseModel):
 class PlannedStop(BaseModel):
     """Ordered pickup or factory destination stop inside a planned trip."""
 
+    is_own: bool = True
     sequence: int
     stop_type: Literal["pickup", "destination"]
     lot_code: str | None = None
     label: str
     province: str
-    geo_lat: float
-    geo_lng: float
+    geo_lat: float | None
+    geo_lng: float | None
     eta_time: str
     departure_time: str
     loading_minutes: int
@@ -195,6 +204,8 @@ class ConstraintCheck(BaseModel):
 class PlannedTrip(BaseModel):
     """One consolidated 1T/2T truck trip with stops, route geometry, costs, and checks."""
 
+    offer_ids: list[uuid.UUID] = Field(default_factory=list)
+    has_hidden_stops: bool = False
     trip_code: str
     color_hex: str
     vehicle_class: str
@@ -222,7 +233,7 @@ class PlannedTrip(BaseModel):
     savings_vnd: int
     savings_pct: float
     peak_hour_ban_warning: str | None = None
-    google_maps_nav_url: str
+    google_maps_nav_url: str | None
     route_geometry: list[list[float]]
     stops: list[PlannedStop]
     allocations: list[FreightAllocationRow]

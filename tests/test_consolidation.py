@@ -479,27 +479,16 @@ async def test_dong_nai_6_lot_clustering_423_fallback_and_cache_hit(
     assert recorded_vietmap_capacities[0] is not None
     assert int(recorded_vietmap_capacities[0]) > 2000
 
-    # Check both trips: one OK (76 crates), one blocked (85 > 84 soft-ripe crates).
-    crates_to_trip = {t.total_crates: t for t in plan1.trips}
-    assert set(crates_to_trip.keys()) == {76, 85}
-
-    t_ok = crates_to_trip[76]
-    assert t_ok.stacking_status == "ok"
-    assert t_ok.can_confirm is True
-    assert t_ok.gross_vehicle_weight_kg == pytest.approx(2800 + 1520 + 76 * 1.8)
-    assert t_ok.feeder_transfer_fee_vnd == 150_000
-    assert t_ok.peak_hour_ban_warning is not None
-    assert "05:00-08:00" in t_ok.peak_hour_ban_warning
-    assert len(t_ok.route_geometry) > 20
-    assert sum(a.allocated_freight_vnd for a in t_ok.allocations) == t_ok.total_trip_cost_vnd
-
-    t_over = crates_to_trip[85]
-    assert t_over.stacking_status == "exceeds_soft_ripe_limit"
-    assert t_over.can_confirm is False
-    assert t_over.gross_vehicle_weight_kg == pytest.approx(2800 + 1700 + 85 * 1.8)
-    assert t_over.feeder_transfer_fee_vnd == 150_000
-    assert t_over.peak_hour_ban_warning is not None
-    assert sum(a.allocated_freight_vnd for a in t_over.allocations) == t_over.total_trip_cost_vnd
+    assert sorted(t.total_crates for t in plan1.trips) == [80, 81]
+    for trip in plan1.trips:
+        assert trip.stacking_status == "ok" and trip.can_confirm
+        assert trip.gross_vehicle_weight_kg == pytest.approx(
+            2800 + trip.total_net_kg + trip.total_crates * 1.8
+        )
+        assert trip.peak_hour_ban_warning and "05:00-08:00" in trip.peak_hour_ban_warning
+        assert len(trip.route_geometry) > 20
+        assert sum(a.allocated_freight_vnd for a in trip.allocations) == trip.total_trip_cost_vnd
+    assert sum(t.feeder_transfer_fee_vnd for t in plan1.trips) == 300_000
 
     # Firm profile allows 85 crates (<= 112).
     firm_req = req.model_copy(update={"ripeness_profile": "firm"})
@@ -517,7 +506,7 @@ async def test_dong_nai_6_lot_clustering_423_fallback_and_cache_hit(
         (await db_session.execute(select(func.count(VietMapRouteSnapshot.id)))).scalar_one()
     )
     lot_count = int((await db_session.execute(select(func.count(Lot.id)))).scalar_one())
-    assert snap_count == 8
+    assert snap_count == 10
     assert lot_count == 0
 
 
@@ -563,9 +552,8 @@ async def test_haversine_fallback_and_degenerate_single_lot(db_session: AsyncSes
     assert plan.summary.total_trips == 1
     trip = plan.trips[0]
     assert sum(a.allocated_freight_vnd for a in trip.allocations) == trip.total_trip_cost_vnd
-    assert any(
-        c.code == "freight_vs_solo" and c.status == "warning" for c in trip.constraint_checks
-    )
+    assert trip.vehicle_class == "truck_2t" and trip.can_confirm
+    assert trip.total_trip_cost_vnd == trip.allocations[0].solo_cost_vnd
 
 
 async def test_vietmap_status_and_tile_proxy(
@@ -738,20 +726,20 @@ async def test_candidates_scoping_and_plan_endpoint(
     db_session.add_all([lot_a, lot_b])
     await db_session.commit()
 
-    # Grower A sees own collection point, active factories, and ONLY own lot.
+    # Grower A sees own collection point, active factories, and no unapproved lots.
     cand_a = await client.get("/api/v1/consolidation/candidates", headers=headers_a)
     assert cand_a.status_code == 200
     data_a = cand_a.json()
     assert data_a["own_collection_point"]["point_code"] == "CP-A"
     assert len(data_a["factories"]) == 1
-    assert [lot["lot_code"] for lot in data_a["lots"]] == ["LOT-TEST-A"]
+    assert data_a["lots"] == []
 
-    # Buyer sees all eligible lots.
+    # Buyer sees factories but no candidates.
     cand_buyer = await client.get("/api/v1/consolidation/candidates", headers=buyer_headers)
     assert cand_buyer.status_code == 200
-    assert {lot["lot_code"] for lot in cand_buyer.json()["lots"]} == {"LOT-TEST-A", "LOT-TEST-B"}
+    assert cand_buyer.json()["lots"] == []
 
-    # Grower B cannot plan on Grower A's lot explicitly (403).
+    # A receiving date is mandatory.
     forbidden_plan = await client.post(
         "/api/v1/consolidation/plan",
         headers=headers_b,
@@ -761,10 +749,11 @@ async def test_candidates_scoping_and_plan_endpoint(
             "lot_ids": [str(lot_a.id)],
         },
     )
-    assert forbidden_plan.status_code == 403
+    assert forbidden_plan.status_code == 400
+    assert forbidden_plan.json()["code"] == "RECEIVING_DATE_REQUIRED"
 
     # Grower B with lot_ids=None scopes to own lots only (200, not 403).
-    # Lot B has no collection_point_id so it lands in unassigned_lots cleanly.
+    # No confirmed offer means no unassigned lot either.
     scoped_plan = await client.post(
         "/api/v1/consolidation/plan",
         headers=headers_b,
@@ -772,12 +761,13 @@ async def test_candidates_scoping_and_plan_endpoint(
             "source_mode": "real_db",
             "factory_id": str(fac.id),
             "lot_ids": None,
+            "receiving_date": "2099-01-01",
         },
     )
     assert scoped_plan.status_code == 200
     scoped_body = scoped_plan.json()
     assert scoped_body["summary"]["total_lots"] == 0
-    assert [lot["lot_code"] for lot in scoped_body["unassigned_lots"]] == ["LOT-TEST-B"]
+    assert scoped_body["unassigned_lots"] == []
 
     # Duplicate lot_code in sandbox_lots is rejected (400 DUPLICATE_LOT_CODE).
     dup_res = await client.post(
