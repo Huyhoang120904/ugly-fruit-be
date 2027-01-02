@@ -47,6 +47,7 @@ class GradingCardDraftCreate(BaseModel):
     visual_assessment: dict[str, Any] = Field(default_factory=dict)
     physical_measurements: list[PhysicalMeasurement] = Field(default_factory=list)
     factory_spec_evaluation: list[FactorySpecEvaluation] = Field(default_factory=list)
+    factory_id: uuid.UUID | None = None
 
 
 class GradingCardSignRequest(BaseModel):
@@ -64,6 +65,8 @@ class GradingCardSummary(BaseModel):
     revision: int
     status: GradingCardStatus
     drafted_by_role: UserRole | None = None
+    factory_id: uuid.UUID | None = None
+    factory_name: str | None = None
     crates_sampled: int
     fruits_inspected: int
     low_sample_power: bool
@@ -163,9 +166,3 @@ class LotDetailRead(LotRead):
     """Detailed lot representation including full append-only grading history."""
 
     grading_cards: list[GradingCardRead] = Field(default_factory=list)
-
-
-class WeightReservationRequest(BaseModel):
-    """Request payload for concurrency-safe lot weight reservation."""
-
-    weight_kg: Decimal = Field(gt=0, decimal_places=2)

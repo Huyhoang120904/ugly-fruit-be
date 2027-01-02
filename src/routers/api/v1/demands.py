@@ -10,7 +10,9 @@ from src.dependencies.auth import get_current_user, require_roles
 from src.dependencies.db import DbSession
 from src.models.user import User
 from src.schemas.demand import DemandCreate, DemandFactoryOption, DemandRead, DemandUpdate
+from src.schemas.offer import LotMatch
 from src.services.demand_service import DemandService
+from src.services.offer_service import OfferService
 from src.utils.pagination import PaginatedResponse
 
 router = APIRouter(prefix="/demands", tags=["Demands"])
@@ -19,6 +21,11 @@ SignedInUser = Annotated[User, Depends(get_current_user)]
 DemandWriter = Annotated[
     User,
     Depends(require_roles(UserRole.FACTORY_BUYER, UserRole.ADMIN)),
+]
+# KCS pick a factory for a grading card from the same list, without any right to post demands.
+FactoryOptionReader = Annotated[
+    User,
+    Depends(require_roles(UserRole.FACTORY_BUYER, UserRole.FACTORY_KCS, UserRole.ADMIN)),
 ]
 
 
@@ -55,9 +62,9 @@ async def post_demand(
 @router.get("/factory-options", response_model=list[DemandFactoryOption])
 async def get_demand_factory_options(
     db: DbSession,
-    current_user: DemandWriter,
+    current_user: FactoryOptionReader,
 ) -> list[DemandFactoryOption]:
-    """List the factories the caller may post demands for."""
+    """List the caller's active factories: to post demands for, or to sign cards for."""
     return await DemandService(db).list_factory_options(current_user)
 
 
@@ -69,6 +76,16 @@ async def get_demand(
 ) -> DemandRead:
     """Return one demand within the caller's scope."""
     return await DemandService(db).get_demand(demand_id, current_user)
+
+
+@router.get("/{demand_id}/matches", response_model=list[LotMatch])
+async def get_demand_matches(
+    demand_id: uuid.UUID,
+    db: DbSession,
+    current_user: SignedInUser,
+) -> list[LotMatch]:
+    """Lots that could be offered for this demand; growers get only their own."""
+    return await OfferService(db).list_matches(demand_id, current_user)
 
 
 @router.patch("/{demand_id}", response_model=DemandRead)

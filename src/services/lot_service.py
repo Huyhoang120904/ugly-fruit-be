@@ -3,14 +3,13 @@
 import math
 import uuid
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
 from typing import cast
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import utc_now
-from src.core.enums import Cultivar, GradingCardStatus, LotStatus, UserRole
+from src.core.enums import Cultivar, GradingCardStatus, LotStatus, OfferCloseReason, UserRole
 from src.core.exceptions import (
     BadRequestError,
     ConflictError,
@@ -19,7 +18,9 @@ from src.core.exceptions import (
 )
 from src.models.lot import GradingCardRevision, Lot
 from src.models.user import User
+from src.repositories.identity_repository import FactoryRepository
 from src.repositories.lot_repository import GradingCardRepository, LotRepository
+from src.repositories.offer_repository import LotOfferRepository
 from src.schemas.consolidation import RipenessProfile
 from src.schemas.lot import (
     GradingCardDraftCreate,
@@ -31,6 +32,7 @@ from src.schemas.lot import (
     LotRead,
     LotUpdate,
 )
+from src.services.factory_scope import member_factory_ids
 from src.services.location_service import LocationService
 from src.utils import clock
 from src.utils.hashing import canonical_sha256
@@ -124,6 +126,7 @@ def compute_card_sha256(
         "lot_id": str(card.lot_id),
         "lot_code": lot_code,
         "revision": card.revision,
+        "factory_id": str(card.factory_id) if card.factory_id is not None else None,
         "crates_sampled": card.crates_sampled,
         "fruits_inspected": card.fruits_inspected,
         "low_sample_power": card.low_sample_power,
@@ -181,8 +184,11 @@ class LotService:
     """Application service orchestrating lot and grading card workflows."""
 
     def __init__(self, db: AsyncSession) -> None:
+        self.db = db
         self.lot_repo = LotRepository(db)
         self.card_repo = GradingCardRepository(db)
+        self.factory_repo = FactoryRepository(db)
+        self.offer_repo = LotOfferRepository(db)
 
     async def _next_lot_code(self, province: str, harvest_date: date) -> str:
         prefix = f"LOT-{province_to_code(province)}-{harvest_date.strftime('%Y%m%d')}-"
@@ -335,6 +341,7 @@ class LotService:
             for card in lot.grading_cards:
                 card.status = GradingCardStatus.SUPERSEDED.value
             lot.status = LotStatus.AWAITING_QA.value
+            await self.offer_repo.void_live(OfferCloseReason.LOT_CHANGED, lot_id=lot.id)
         await self.lot_repo.commit()
         return await self.get_lot_detail(lot_id)
 
@@ -345,8 +352,51 @@ class LotService:
         ensure_lot_active(lot)
         ensure_lot_unallocated(lot)
         lot.status = LotStatus.CANCELLED.value
+        await self.offer_repo.void_live(OfferCloseReason.LOT_CANCELLED, lot_id=lot.id)
         await self.lot_repo.commit()
         return await self.get_lot_detail(lot_id)
+
+    async def _factory_for_new_card(
+        self, requested_id: uuid.UUID | None, author: User | None
+    ) -> uuid.UUID | None:
+        """KCS cards belong to one of the author's factories; a grower's draft to none."""
+        if author is not None and author.role == UserRole.GROWER.value:
+            return None
+        if author is not None and author.role == UserRole.FACTORY_KCS.value:
+            own = await member_factory_ids(self.db, author)
+            if requested_id is None:
+                if len(own) != 1:
+                    raise BadRequestError(
+                        "Vui lòng chọn xưởng cho phiếu kiểm.", code="FACTORY_REQUIRED"
+                    )
+                return own[0]
+            if requested_id not in own:
+                raise NotFoundError("Không tìm thấy xưởng.", code="FACTORY_NOT_FOUND")
+        elif requested_id is not None and await self.factory_repo.get_by_id(requested_id) is None:
+            raise NotFoundError("Không tìm thấy xưởng.", code="FACTORY_NOT_FOUND")
+        return requested_id
+
+    async def _claim_card_for_signer(self, card: GradingCardRevision, signer: User) -> None:
+        """KCS sign only their own factories' cards; an unassigned draft becomes theirs."""
+        own = await member_factory_ids(self.db, signer)
+        if card.factory_id is None:
+            if len(own) != 1:
+                raise BadRequestError(
+                    "Phiếu nháp chưa gắn xưởng. Vui lòng lập phiếu mới và chọn xưởng.",
+                    code="FACTORY_REQUIRED",
+                )
+            card.factory_id = own[0]
+        elif card.factory_id not in own:
+            raise ForbiddenError(
+                "Phiếu này thuộc xưởng khác nên bạn không thể ký.",
+                code="CARD_FACTORY_FORBIDDEN",
+            )
+
+    async def _reload_card(self, card_id: uuid.UUID) -> GradingCardRevision:
+        card = await self.card_repo.get_with_factory(card_id)
+        if card is None:  # pragma: no cover - cards are never deleted
+            raise NotFoundError("Grading card not found.", code="GRADING_CARD_NOT_FOUND")
+        return card
 
     async def create_grading_card_draft(
         self,
@@ -376,6 +426,7 @@ class LotService:
                 "Số sọt lấy mẫu không được nhiều hơn tổng số sọt của lô.",
                 code="CRATES_SAMPLED_EXCEEDS_TOTAL",
             )
+        factory_id = await self._factory_for_new_card(payload.factory_id, author)
         visual = payload.visual_assessment
         measurements = [m.model_dump(mode="json") for m in payload.physical_measurements]
         if author is not None and author.role == UserRole.GROWER.value:
@@ -395,6 +446,7 @@ class LotService:
             lot_id=lot.id,
             revision=next_revision,
             created_by_user_id=author.id if author is not None else None,
+            factory_id=factory_id,
             drafted_by_role=author.role if author is not None else None,
             status=GradingCardStatus.DRAFT.value,
             crates_sampled=payload.crates_sampled,
@@ -408,16 +460,17 @@ class LotService:
         )
         self.card_repo.add(card)
         await self.card_repo.commit()
-        await self.card_repo.refresh(card)
-        return card
+        return await self._reload_card(card.id)
 
     async def sign_grading_card(
         self,
         lot_id: uuid.UUID,
         revision: int,
         payload: GradingCardSignRequest,
+        *,
+        signer: User | None = None,
     ) -> GradingCardRevision:
-        """Sign a draft grading card with SHA-256 and supersede prior signed revisions."""
+        """Sign a draft with SHA-256 and supersede its factory's earlier signed revisions."""
         lot = await self._lock_lot(lot_id)
         ensure_lot_active(lot)
 
@@ -440,6 +493,9 @@ class LotService:
                 code="GROWER_DRAFT_NOT_SIGNABLE",
             )
 
+        if signer is not None and signer.role == UserRole.FACTORY_KCS.value:
+            await self._claim_card_for_signer(target, signer)
+
         signed_at = utc_now()
         reviewer_name = payload.reviewer_name.strip()
         digest = compute_card_sha256(
@@ -452,6 +508,7 @@ class LotService:
         for existing_card in lot.grading_cards:
             if (
                 existing_card.id != target.id
+                and existing_card.factory_id == target.factory_id
                 and existing_card.status == GradingCardStatus.SIGNED.value
             ):
                 existing_card.status = GradingCardStatus.SUPERSEDED.value
@@ -465,29 +522,4 @@ class LotService:
             lot.status = LotStatus.GRADED.value
 
         await self.lot_repo.commit()
-        await self.card_repo.refresh(target)
-        return target
-
-    async def reserve_lot_weight(self, lot_id: uuid.UUID, kg: Decimal) -> Lot:
-        """Atomically reserve available lot weight using SELECT ... FOR UPDATE."""
-        if kg <= 0:
-            raise BadRequestError("Reservation weight must be positive.", code="INVALID_WEIGHT")
-
-        lot = await self._lock_lot(lot_id)
-        ensure_lot_active(lot)
-
-        if lot.available_weight_kg < kg:
-            raise ConflictError(
-                f"Requested {kg} kg exceeds available weight ({lot.available_weight_kg} kg).",
-                code="INSUFFICIENT_AVAILABLE_WEIGHT",
-            )
-
-        lot.available_weight_kg = lot.available_weight_kg - kg
-        lot.status = (
-            LotStatus.FULLY_ALLOCATED.value
-            if lot.available_weight_kg == 0
-            else LotStatus.PARTIALLY_ALLOCATED.value
-        )
-        await self.lot_repo.commit()
-        await self.lot_repo.refresh(lot)
-        return lot
+        return await self._reload_card(target.id)

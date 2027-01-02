@@ -1,6 +1,7 @@
 """Async SQLAlchemy repositories for Domain 1 Identity & Organization models."""
 
 import uuid
+from collections.abc import Collection
 
 from sqlalchemy import select
 
@@ -28,6 +29,10 @@ class CollectionPointRepository(BaseRepository[CollectionPoint]):
     """Data access for collection points (vựa / HTX / farm / hub)."""
 
     model = CollectionPoint
+
+    async def list_by_ids(self, point_ids: Collection[uuid.UUID]) -> list[CollectionPoint]:
+        stmt = select(CollectionPoint).where(CollectionPoint.id.in_(point_ids))
+        return list((await self.db.execute(stmt)).scalars().all())
 
     async def get_by_code(self, point_code: str) -> CollectionPoint | None:
         stmt = select(CollectionPoint).where(

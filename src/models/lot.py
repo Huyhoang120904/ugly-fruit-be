@@ -24,6 +24,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.core.database import Base, TimestampMixin
 from src.core.enums import GradingCardStatus, LotStatus
+from src.models.identity import Factory
 
 JSONPayload = JSON().with_variant(JSONB(), "postgresql")
 
@@ -111,6 +112,13 @@ class GradingCardRevision(TimestampMixin, Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # Factory the card was made for. Null (grower or legacy cards) never counts for an offer.
+    factory_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("factories.id", ondelete="RESTRICT"),
+        index=True,
+        nullable=True,
+    )
     # Role of the author, so a grower's own draft is never mistaken for a KCS inspection.
     drafted_by_role: Mapped[str | None] = mapped_column(String(32), nullable=True)
     status: Mapped[str] = mapped_column(
@@ -136,3 +144,9 @@ class GradingCardRevision(TimestampMixin, Base):
     card_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     lot: Mapped[Lot] = relationship(back_populates="grading_cards")
+    # Always loaded explicitly; an implicit lazy load would fail under asyncio.
+    factory: Mapped[Factory | None] = relationship(lazy="raise")
+
+    @property
+    def factory_name(self) -> str | None:
+        return self.factory.name if self.factory is not None else None

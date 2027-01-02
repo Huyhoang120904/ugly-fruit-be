@@ -3,13 +3,14 @@
 import uuid
 from collections.abc import Mapping
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, cast
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.enums import Cultivar, DemandStatus, ProcessType, UserRole
+from src.core.enums import Cultivar, DemandStatus, OfferCloseReason, ProcessType, UserRole
 from src.core.exceptions import (
     BadRequestError,
     ConflictError,
@@ -20,27 +21,29 @@ from src.models.demand import FactoryDemand
 from src.models.identity import Factory
 from src.models.user import User
 from src.repositories.demand_repository import FactoryDemandRepository
-from src.repositories.identity_repository import (
-    FactoryRepository,
-    OrganizationMemberRepository,
-)
+from src.repositories.identity_repository import FactoryRepository
+from src.repositories.offer_repository import LotOfferRepository
 from src.schemas.consolidation import RipenessProfile
 from src.schemas.demand import DemandCreate, DemandFactoryOption, DemandRead, DemandUpdate
+from src.services.factory_scope import member_factory_ids
+from src.services.matching_rules import demand_capacity_kg, is_demand_expired
 from src.utils import clock
 from src.utils.identifiers import format_demand_code, generate_ulid
 from src.utils.pagination import PaginatedResponse, calculate_offset
 
+# Terms a standing offer was made on: changing one voids it, and confirmed lots freeze them.
+OFFER_TERMS = (
+    "cultivar",
+    "process_type",
+    "price_vnd_kg",
+    "receiving_date",
+    "accepted_ripeness",
+    "min_brix",
+    "max_defect_pct",
+)
 
-def is_demand_expired(demand: FactoryDemand) -> bool:
-    """An open demand growers no longer see because its deadline or receiving date passed."""
-    if demand.status != DemandStatus.OPEN.value:
-        return False
-    if demand.receiving_date < clock.vn_today():
-        return True
-    return demand.respond_by is not None and clock.as_utc(demand.respond_by) <= clock.now()
 
-
-def to_demand_read(demand: FactoryDemand) -> DemandRead:
+def to_demand_read(demand: FactoryDemand, confirmed_kg: Decimal) -> DemandRead:
     """Map a FactoryDemand (with preloaded factory) into DemandRead."""
     return DemandRead(
         id=demand.id,
@@ -65,6 +68,8 @@ def to_demand_read(demand: FactoryDemand) -> DemandRead:
         notes=demand.notes,
         status=DemandStatus(demand.status),
         is_expired=is_demand_expired(demand),
+        confirmed_kg=confirmed_kg,
+        remaining_kg=max(demand.quantity_kg - confirmed_kg, Decimal(0)),
         created_at=demand.created_at,
         updated_at=demand.updated_at,
     )
@@ -125,6 +130,22 @@ def check_demand_terms(
         )
 
 
+def _terms_changed(demand: FactoryDemand, merged: Mapping[str, Any]) -> bool:
+    def differs(name: str) -> bool:
+        if name == "accepted_ripeness":
+            return set(merged[name]) != set(demand.accepted_ripeness)
+        return bool(merged[name] != getattr(demand, name))
+
+    return any(differs(name) for name in OFFER_TERMS)
+
+
+def _has_confirmed_lots() -> ConflictError:
+    return ConflictError(
+        "Nhu cầu đã chốt lô nên không thể huỷ hoặc đổi điều kiện thu mua.",
+        code="DEMAND_HAS_CONFIRMED_LOTS",
+    )
+
+
 def _demand_not_found() -> NotFoundError:
     return NotFoundError("Không tìm thấy nhu cầu thu mua.", code="DEMAND_NOT_FOUND")
 
@@ -137,25 +158,10 @@ class DemandService:
     """Application service for factory demands."""
 
     def __init__(self, db: AsyncSession) -> None:
+        self.db = db
         self.demand_repo = FactoryDemandRepository(db)
         self.factory_repo = FactoryRepository(db)
-        self.member_repo = OrganizationMemberRepository(db)
-
-    async def _member_factory_ids(self, user: User) -> list[uuid.UUID]:
-        """Factories a buyer or KCS user may act for. Never empty."""
-        member = await self.member_repo.get_primary_for_user(user.id)
-        factory_ids: list[uuid.UUID] = []
-        if member is not None:
-            if member.scoped_factory_id is not None:
-                factory_ids = [member.scoped_factory_id]
-            else:
-                factory_ids = await self.factory_repo.list_ids_by_org(member.organization_id)
-        if not factory_ids:
-            raise ForbiddenError(
-                "Tài khoản chưa được gắn với xưởng nào.",
-                code="FACTORY_SCOPE_MISSING",
-            )
-        return factory_ids
+        self.offer_repo = LotOfferRepository(db)
 
     async def _read_scope(self, user: User) -> tuple[list[uuid.UUID] | None, datetime | None]:
         """Return (factory_ids, open_to_growers_at) for the user's role."""
@@ -163,11 +169,12 @@ class DemandService:
             return None, None
         if user.role == UserRole.GROWER.value:
             return None, clock.now()
-        return await self._member_factory_ids(user), None
+        return await member_factory_ids(self.db, user), None
 
-    async def _find(
+    async def find(
         self, demand_id: uuid.UUID, user: User, *, for_update: bool = False
     ) -> FactoryDemand:
+        """Fetch one demand the user may see, or raise DEMAND_NOT_FOUND."""
         factory_ids, open_to_growers_at = await self._read_scope(user)
         demand = await self.demand_repo.get_scoped(
             demand_id,
@@ -180,7 +187,7 @@ class DemandService:
         return demand
 
     async def _find_open_for_write(self, demand_id: uuid.UUID, user: User) -> FactoryDemand:
-        demand = await self._find(demand_id, user, for_update=True)
+        demand = await self.find(demand_id, user, for_update=True)
         if demand.status != DemandStatus.OPEN.value:
             raise ConflictError(
                 "Nhu cầu này không còn mở nên không thể thay đổi.",
@@ -188,11 +195,14 @@ class DemandService:
             )
         return demand
 
+    async def _read(self, demand: FactoryDemand) -> DemandRead:
+        return to_demand_read(demand, await self.offer_repo.confirmed_kg(demand.id))
+
     async def _reload(self, demand_id: uuid.UUID) -> DemandRead:
         demand = await self.demand_repo.get_scoped(demand_id)
         if demand is None:  # pragma: no cover - defensive guard
             raise _demand_not_found()
-        return to_demand_read(demand)
+        return await self._read(demand)
 
     async def _factory_for_new_demand(self, requested_id: uuid.UUID | None, user: User) -> Factory:
         options = await self._postable_factories(user)
@@ -208,7 +218,7 @@ class DemandService:
     async def _postable_factories(self, user: User) -> list[Factory]:
         is_admin = user.role == UserRole.ADMIN.value
         factories = await self.factory_repo.list_active(
-            None if is_admin else await self._member_factory_ids(user)
+            None if is_admin else await member_factory_ids(self.db, user)
         )
         if not factories and not is_admin:
             raise ForbiddenError(
@@ -218,7 +228,7 @@ class DemandService:
         return factories
 
     async def list_factory_options(self, user: User) -> list[DemandFactoryOption]:
-        """Return the active factories the user may post demands for."""
+        """Return the active factories in the user's scope (all of them for an admin)."""
         return [
             DemandFactoryOption.model_validate(item)
             for item in await self._postable_factories(user)
@@ -275,8 +285,9 @@ class DemandService:
             offset=calculate_offset(page, page_size),
             limit=page_size,
         )
+        confirmed = await self.offer_repo.confirmed_kg_by_demand([d.id for d in demands])
         return PaginatedResponse(
-            items=[to_demand_read(demand) for demand in demands],
+            items=[to_demand_read(d, confirmed.get(d.id, Decimal(0))) for d in demands],
             total=total,
             page=page,
             page_size=page_size,
@@ -284,7 +295,7 @@ class DemandService:
 
     async def get_demand(self, demand_id: uuid.UUID, user: User) -> DemandRead:
         """Return one demand visible to the user."""
-        return to_demand_read(await self._find(demand_id, user))
+        return await self._read(await self.find(demand_id, user))
 
     async def update_demand(
         self, demand_id: uuid.UUID, payload: DemandUpdate, user: User
@@ -306,6 +317,20 @@ class DemandService:
                     or clock.as_utc(merged["respond_by"]) != clock.as_utc(demand.respond_by)
                 ),
             )
+            confirmed_kg = await self.offer_repo.confirmed_kg(demand.id)
+            reoffer = _terms_changed(demand, merged)
+            if reoffer and confirmed_kg > 0:
+                raise _has_confirmed_lots()
+            capacity = demand_capacity_kg(merged["quantity_kg"], merged["quantity_tolerance_pct"])
+            if capacity < confirmed_kg:
+                raise ConflictError(
+                    "Khối lượng cần kèm dung sai không được thấp hơn phần đã chốt.",
+                    code="QUANTITY_BELOW_CONFIRMED",
+                )
+            if reoffer:
+                await self.offer_repo.void_live(
+                    OfferCloseReason.DEMAND_CHANGED, demand_id=demand.id
+                )
             for name, value in changes.items():
                 setattr(demand, name, value)
             await self.demand_repo.commit()
@@ -314,8 +339,11 @@ class DemandService:
     async def set_status(
         self, demand_id: uuid.UUID, status: DemandStatus, user: User
     ) -> DemandRead:
-        """Move an open demand to closed or cancelled."""
+        """Move an open demand to closed or cancelled, ending its pending offers."""
         demand = await self._find_open_for_write(demand_id, user)
+        if status == DemandStatus.CANCELLED and await self.offer_repo.confirmed_kg(demand.id) > 0:
+            raise _has_confirmed_lots()
+        await self.offer_repo.void_live(OfferCloseReason.DEMAND_CLOSED, demand_id=demand.id)
         demand.status = status.value
         await self.demand_repo.commit()
         return await self._reload(demand_id)

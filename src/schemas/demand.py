@@ -146,5 +146,7 @@ class DemandRead(BaseModel):
     notes: str | None
     status: DemandStatus
     is_expired: bool
+    confirmed_kg: JsonNumber
+    remaining_kg: JsonNumber
     created_at: UtcDateTime
     updated_at: UtcDateTime

@@ -98,6 +98,51 @@ class LotStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class OfferStatus(StrEnum):
+    """Stored states of a whole-lot offer. `expired` is derived and never stored."""
+
+    INVITED = "invited"
+    OFFERED = "offered"
+    CONFIRMED = "confirmed"
+    DECLINED = "declined"
+    WITHDRAWN = "withdrawn"
+    VOIDED = "voided"
+
+
+class OfferInitiator(StrEnum):
+    """Which side opened the offer."""
+
+    GROWER = "grower"
+    FACTORY = "factory"
+
+
+class OfferAction(StrEnum):
+    """What a caller may do with an offer right now."""
+
+    ACCEPT = "accept"
+    CONFIRM = "confirm"
+    DECLINE = "decline"
+    WITHDRAW = "withdraw"
+
+
+class OfferGroup(StrEnum):
+    """Tabs of the offer list."""
+
+    OPEN = "open"
+    CONFIRMED = "confirmed"
+    CLOSED = "closed"
+
+
+class OfferCloseReason(StrEnum):
+    """Why the system voided an offer."""
+
+    LOT_CHANGED = "lot_changed"
+    LOT_CANCELLED = "lot_cancelled"
+    LOT_TAKEN = "lot_taken"
+    DEMAND_CHANGED = "demand_changed"
+    DEMAND_CLOSED = "demand_closed"
+
+
 class GradingCardStatus(StrEnum):
     """Append-only lifecycle for grading card revisions."""
 

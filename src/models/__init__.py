@@ -9,6 +9,7 @@ from src.models.identity import (
     OrganizationMember,
 )
 from src.models.lot import GradingCardRevision, Lot
+from src.models.offer import LotOffer
 from src.models.user import RevokedToken, User
 from src.models.vietmap import VietMapRouteSnapshot
 
@@ -19,6 +20,7 @@ __all__ = [
     "FactoryDemand",
     "GradingCardRevision",
     "Lot",
+    "LotOffer",
     "Organization",
     "OrganizationMember",
     "RevokedToken",

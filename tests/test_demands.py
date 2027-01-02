@@ -188,6 +188,7 @@ async def test_create_returns_full_demand_read(client: AsyncClient, world: World
     assert body["max_defect_pct"] == 8
     assert body["notes"] == "Giao tại cổng số 2"
     assert body["status"] == "open"
+    assert (body["confirmed_kg"], body["remaining_kg"]) == (0, 1500.5)
     assert _instant(body["created_at"])
     assert _instant(body["updated_at"])
     assert "contact_name" not in body and "contact_phone" not in body
@@ -567,7 +568,12 @@ async def test_patch_is_partial_and_explicit_null_clears(client: AsyncClient, wo
 
     partial = await client.patch(url, json={"quantity_kg": 3000}, headers=world.buyer)
     assert partial.status_code == 200, partial.text
-    expected = {**demand, "quantity_kg": 3000, "updated_at": partial.json()["updated_at"]}
+    expected = {
+        **demand,
+        "quantity_kg": 3000,
+        "remaining_kg": 3000,
+        "updated_at": partial.json()["updated_at"],
+    }
     assert partial.json() == expected
 
     cleared = await client.patch(
@@ -775,3 +781,28 @@ async def test_demand_reports_expiry(client: AsyncClient, world: World, clock: C
     assert (await client.get(url, headers=world.buyer)).json()["is_expired"] is True
     closed = await client.post(f"{url}/close", headers=world.buyer)
     assert closed.json()["is_expired"] is False
+
+
+async def test_kcs_reads_factory_options_but_cannot_post(
+    client: AsyncClient, db_session: AsyncSession, world: World
+) -> None:
+    second_factory = await _factory(db_session, world.org_id)
+    other_org = await _org(db_session)
+    await _factory(db_session, other_org)
+    scoped = await _login(
+        client, db_session, UserRole.FACTORY_KCS, org_id=world.org_id, factory_id=world.factory_id
+    )
+    org_wide = await _login(client, db_session, UserRole.FACTORY_KCS, org_id=world.org_id)
+    url = f"{DEMANDS}/factory-options"
+
+    mine = await client.get(url, headers=scoped)
+    assert mine.status_code == 200, mine.text
+    assert mine.json() == (await client.get(url, headers=world.buyer)).json()
+    assert [item["id"] for item in mine.json()] == [str(world.factory_id)]
+    both = await client.get(url, headers=org_wide)
+    assert {item["id"] for item in both.json()} == {str(world.factory_id), str(second_factory)}
+
+    refused = await client.get(url, headers=world.grower)
+    assert (refused.status_code, refused.json()["code"]) == (403, "INSUFFICIENT_ROLE")
+    posted = await client.post(DEMANDS, json=_payload(), headers=scoped)
+    assert (posted.status_code, posted.json()["code"]) == (403, "INSUFFICIENT_ROLE")

@@ -1,4 +1,4 @@
-"""Tests for Lots lifecycle, RBAC, idempotent draft_id, grading revisions, and reservation."""
+"""Tests for Lots lifecycle, RBAC, idempotent draft_id and grading revisions."""
 
 import uuid
 from datetime import UTC, date, datetime
@@ -8,8 +8,9 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.enums import Cultivar, UserRole
-from src.core.exceptions import ConflictError
+from src.core.enums import Cultivar, OrgStatus, OrgType, UserRole
+from src.models.identity import Factory, Organization
+from src.models.lot import Lot
 from src.schemas.lot import GradingCardDraftCreate, GradingCardSignRequest, LotCreate
 from src.services.auth_service import AuthService
 from src.services.lot_service import LotService
@@ -28,17 +29,47 @@ def _sample_lot_payload(draft_id: uuid.UUID | None = None) -> dict[str, object]:
     }
 
 
+async def _kcs_factory(db_session: AsyncSession) -> tuple[uuid.UUID, uuid.UUID]:
+    """KCS sign for a factory, so a KCS account needs one to draft a card."""
+    org = Organization(
+        org_code=f"ORG-{uuid.uuid4().hex[:10].upper()}",
+        name="Nhà máy thử nghiệm",
+        org_type=OrgType.FACTORY.value,
+        province="Đồng Nai",
+        status=OrgStatus.ACTIVE.value,
+    )
+    db_session.add(org)
+    await db_session.flush()
+    factory = Factory(
+        organization_id=org.id,
+        factory_code=f"FAC-{uuid.uuid4().hex[:8].upper()}",
+        name="Xưởng thử nghiệm",
+        province="Đồng Nai",
+        geo_lat=Decimal("10.930000"),
+        geo_lng=Decimal("107.240000"),
+    )
+    db_session.add(factory)
+    await db_session.commit()
+    return org.id, factory.id
+
+
 async def _auth_headers(
     client: AsyncClient, db_session: AsyncSession, role: UserRole
 ) -> dict[str, str]:
     email = f"{role.value}-{uuid.uuid4().hex[:8]}@uglyfruit.vn"
     password = "StrongPassword123!"
     auth_service = AuthService(db_session)
+    org_id: uuid.UUID | None = None
+    factory_id: uuid.UUID | None = None
+    if role == UserRole.FACTORY_KCS:
+        org_id, factory_id = await _kcs_factory(db_session)
     await auth_service.create_user(
         email=email,
         password=password,
         full_name=f"Test {role.value}",
         role=role,
+        organization_id=org_id,
+        scoped_factory_id=factory_id,
         mark_onboarded=True,
     )
     login = await client.post(
@@ -237,59 +268,6 @@ async def test_grading_card_draft_sign_immutability_and_supersede(
     assert detail["latest_grading_card"]["revision"] == 2
 
 
-async def test_reserve_lot_weight_service_and_http_rbac(
-    client: AsyncClient, db_session: AsyncSession
-) -> None:
-    grower_headers = await _auth_headers(client, db_session, UserRole.GROWER)
-    buyer_headers = await _auth_headers(client, db_session, UserRole.FACTORY_BUYER)
-
-    lot_res = await client.post("/api/v1/lots", json=_sample_lot_payload(), headers=grower_headers)
-    assert lot_res.status_code == 201
-    lot_id_str = lot_res.json()["id"]
-    lot_id = uuid.UUID(lot_id_str)
-
-    # Unauthenticated -> 401
-    unauth = await client.post(f"/api/v1/lots/{lot_id_str}/reserve", json={"weight_kg": 100})
-    assert unauth.status_code == 401
-
-    # Grower role forbidden -> 403
-    forbidden = await client.post(
-        f"/api/v1/lots/{lot_id_str}/reserve",
-        json={"weight_kg": 100},
-        headers=grower_headers,
-    )
-    assert forbidden.status_code == 403
-
-    # Buyer reserves via HTTP endpoint
-    http_reserve = await client.post(
-        f"/api/v1/lots/{lot_id_str}/reserve",
-        json={"weight_kg": 300.50},
-        headers=buyer_headers,
-    )
-    assert http_reserve.status_code == 200
-    assert http_reserve.json()["available_weight_kg"] == 550.0
-    assert http_reserve.json()["status"] == "partially_allocated"
-
-    # Over-reservation returns 409 Conflict
-    over = await client.post(
-        f"/api/v1/lots/{lot_id_str}/reserve",
-        json={"weight_kg": 600.0},
-        headers=buyer_headers,
-    )
-    assert over.status_code == 409
-    assert over.json()["code"] == "INSUFFICIENT_AVAILABLE_WEIGHT"
-
-    # Service-level check for full allocation and conflict
-    lot_service = LotService(db_session)
-    with pytest.raises(ConflictError) as exc_info:
-        await lot_service.reserve_lot_weight(lot_id, Decimal("600.00"))
-    assert exc_info.value.code == "INSUFFICIENT_AVAILABLE_WEIGHT"
-
-    full = await lot_service.reserve_lot_weight(lot_id, Decimal("550.00"))
-    assert full.available_weight_kg == Decimal("0.00")
-    assert full.status == "fully_allocated"
-
-
 async def test_same_session_create_draft_and_sign(db_session: AsyncSession) -> None:
     lot_service = LotService(db_session)
     lot, created = await lot_service.create_lot(
@@ -338,7 +316,6 @@ async def test_lot_ripeness_and_cut_time_round_trip(
     client: AsyncClient, db_session: AsyncSession, frozen_now: None
 ) -> None:
     grower = await _auth_headers(client, db_session, UserRole.GROWER)
-    buyer = await _auth_headers(client, db_session, UserRole.FACTORY_BUYER)
     payload = _cut_payload("2030-03-15", ripeness="firm", harvested_at="2030-03-15T06:30:00+07:00")
     cut = datetime(2030, 3, 14, 23, 30, tzinfo=UTC)
 
@@ -349,16 +326,14 @@ async def test_lot_ripeness_and_cut_time_round_trip(
     assert replay.status_code == 200
     listed = await client.get("/api/v1/lots", headers=grower)
     detail = await client.get(f"/api/v1/lots/{lot_id}", headers=grower)
-    reserved = await client.post(
-        f"/api/v1/lots/{lot_id}/reserve", json={"weight_kg": 10}, headers=buyer
-    )
+    patched = await client.patch(f"/api/v1/lots/{lot_id}", json={"notes": "x"}, headers=grower)
 
     for body in (
         created.json(),
         replay.json(),
         listed.json()["items"][0],
         detail.json(),
-        reserved.json(),
+        patched.json(),
     ):
         assert body["ripeness"] == "firm"
         returned = datetime.fromisoformat(body["harvested_at"])
@@ -561,7 +536,6 @@ async def test_cancel_lot_blocks_further_work_and_hides_it_from_buyers(
         await client.post(f"{url}/cancel", headers=grower),
         await client.patch(url, json={"crates_total": 10}, headers=grower),
         await client.post(f"{url}/grading-cards", json=DRAFT_CARD, headers=kcs),
-        await client.post(f"{url}/reserve", json={"weight_kg": 10}, headers=buyer),
     ):
         assert (res.status_code, res.json()["code"]) == (409, "LOT_NOT_ACTIVE")
     assert await _sign(client, url, kcs) == 409
@@ -569,14 +543,18 @@ async def test_cancel_lot_blocks_further_work_and_hides_it_from_buyers(
     assert (await client.get("/api/v1/lots", headers=grower)).json()["total"] == 1
 
 
-async def test_reserved_lot_cannot_be_changed_and_stays_reserved_when_signed(
+async def test_allocated_lot_cannot_be_changed_and_stays_allocated_when_signed(
     client: AsyncClient, db_session: AsyncSession, frozen_now: None
 ) -> None:
     grower = await _auth_headers(client, db_session, UserRole.GROWER)
     kcs = await _auth_headers(client, db_session, UserRole.FACTORY_KCS)
-    buyer = await _auth_headers(client, db_session, UserRole.FACTORY_BUYER)
     url = await _lot(client, grower)
-    await client.post(f"{url}/reserve", json={"weight_kg": 10}, headers=buyer)
+    # A legacy row left by the removed partial reservation.
+    lot = await db_session.get(Lot, uuid.UUID(url.rsplit("/", 1)[1]))
+    assert lot is not None
+    lot.available_weight_kg = lot.declared_weight_kg - Decimal("10")
+    lot.status = "partially_allocated"
+    await db_session.commit()
 
     for res in (
         await client.patch(url, json={"declared_weight_kg": 900}, headers=grower),
