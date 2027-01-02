@@ -10,6 +10,7 @@ from src.models.identity import (
 )
 from src.models.lot import GradingCardRevision, Lot
 from src.models.offer import LotOffer
+from src.models.trip import Trip, TripLot
 from src.models.user import RevokedToken, User
 from src.models.vietmap import VietMapRouteSnapshot
 
@@ -24,6 +25,8 @@ __all__ = [
     "Organization",
     "OrganizationMember",
     "RevokedToken",
+    "Trip",
+    "TripLot",
     "User",
     "VietMapRouteSnapshot",
 ]
