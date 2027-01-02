@@ -1,5 +1,6 @@
 """Public ULID and human-readable lot and demand code identifier helpers."""
 
+import secrets
 import unicodedata
 from datetime import date
 
@@ -51,3 +52,9 @@ def format_lot_code(province: str, harvest_date: date, sequence: int) -> str:
 def format_demand_code(province: str, receiving_date: date, sequence: int) -> str:
     """Format a human-readable factory demand code such as DM-DN-20261226-001."""
     return f"DM-{province_to_code(province)}-{receiving_date.strftime('%Y%m%d')}-{sequence:03d}"
+
+
+def format_trip_code(province: str, receiving_date: date) -> str:
+    """Generate a printable trip reference using an unambiguous suffix alphabet."""
+    suffix = "".join(secrets.choice("234679ACDEFHJKMNPQRTUVWXY") for _ in range(5))
+    return f"TR-{province_to_code(province)}-{receiving_date:%Y%m%d}-{suffix}"
